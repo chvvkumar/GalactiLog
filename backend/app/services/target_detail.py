@@ -833,13 +833,18 @@ async def get_session_detail(target_id: str, date: str, session: AsyncSession) -
         all_hfr_rows = (await session.execute(all_hfr_q)).all()
         all_session_arcsec: dict[str, list[float]] = defaultdict(list)
         all_arcsec_vals: list[float] = []
-        for session_date_val, hfr_val, xpixsz, focallen in all_hfr_rows:
+        # Not named session_date_val: that is the requested night, and it is
+        # read again further down to pick the night's guide sessions. Reusing
+        # the name here left it holding whichever night this loop ended on, so
+        # a target imaged on several nights got another night's guiding, or
+        # none.
+        for row_date, hfr_val, xpixsz, focallen in all_hfr_rows:
             hfr_as = to_arcsec(hfr_val, xpixsz, focallen)
             if hfr_as is None:
                 continue
             all_arcsec_vals.append(hfr_as)
-            if session_date_val:
-                all_session_arcsec[str(session_date_val)].append(hfr_as)
+            if row_date:
+                all_session_arcsec[str(row_date)].append(hfr_as)
         if all_arcsec_vals:
             target_avg_hfr_arcsec = statistics.mean(all_arcsec_vals)
         all_session_medians = [statistics.median(v) for v in all_session_arcsec.values() if v]

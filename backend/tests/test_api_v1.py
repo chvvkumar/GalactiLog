@@ -844,21 +844,6 @@ async def test_session_detail_carries_the_nights_guiding(v1env):
 
     async with _guide_log(v1env.Session, D1, "Esprit 100"):
         guiding = (await _get_ok(path, v1env.read))["guiding"]
-        # DIAGNOSTIC (temporary): what the summary builder sees.
-        if guiding is None:
-            from app.services import target_detail as _td
-            from app.services.normalization import load_telescope_match_set as _lt
-            async with v1env.Session() as _s:
-                _rows = (await _s.execute(text(
-                    "SELECT telescope, session_date, equipment_profile, frame_count "
-                    "FROM phd2_sessions"))).all()
-                _imgs = (await _s.execute(text(
-                    "SELECT DISTINCT telescope, session_date FROM images"))).all()
-                _wanted = await _lt(_s, {"Esprit 100"})
-                _direct = await _td.build_phd2_night_summary(_s, D1, {"Esprit 100"})
-            raise AssertionError(
-                f"DIAG rows={_rows!r} imgs={_imgs!r} wanted={_wanted!r} direct={_direct!r}"
-            )
         # The other night of the same target has no guide log.
         other = await _get_ok(f"/api/v1/targets/{v1env.target}/sessions/{D2}", v1env.read)
 
