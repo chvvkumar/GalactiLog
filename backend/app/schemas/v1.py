@@ -17,7 +17,7 @@ tests/test_schema_name_collisions.py is the check.
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints
 
 
 class Position(BaseModel):
@@ -186,6 +186,22 @@ class Frame(BaseModel):
     ambient_temp: float | None = None
     humidity: float | None = None
     cloud_cover: float | None = None
+    # Pointing, derived from the FITS header (decimal RA/DEC, else
+    # sexagesimal OBJCTRA/OBJCTDEC). The header itself is never exposed.
+    ra: float | None = Field(
+        None, description="Frame centre right ascension, J2000 degrees, from the FITS header.",
+    )
+    dec: float | None = Field(
+        None, description="Frame centre declination, J2000 degrees, from the FITS header.",
+    )
+    rotator_angle: float | None = Field(
+        None,
+        description=(
+            "Rotator mechanical angle in degrees, as written to the FITS header. "
+            "Not a plate-solved sky position angle: compare it only between "
+            "frames from the same rig."
+        ),
+    )
 
 
 class FramePage(BaseModel):
@@ -205,11 +221,39 @@ class SearchHit(BaseModel):
     score: float = 1.0
 
 
+class NightRigTarget(BaseModel):
+    id: str
+    name: str
+    frames: int
+    integration_seconds: float
+
+
+class NightRig(BaseModel):
+    """What one telescope + camera pair got on one night, by canonical name.
+
+    telescope / camera are null for frames that do not name one, so a
+    night's rigs always add up to the night's own frames and seconds. Frames
+    with no resolved target count toward the rig's totals but are not listed
+    under ``targets``; ``unresolved_frames`` / ``unresolved_integration_seconds``
+    say how much of the total they are.
+    """
+
+    telescope: str | None = None
+    camera: str | None = None
+    frames: int
+    integration_seconds: float
+    targets: list[NightRigTarget] = []
+    unresolved_frames: int = 0
+    unresolved_integration_seconds: float = 0
+
+
 class Night(BaseModel):
     date: str
     integration_seconds: float
     targets: int
     frames: int
+    # None unless asked for with include_rigs.
+    rigs: list[NightRig] | None = None
 
 
 # --- Stats -----------------------------------------------------------------
@@ -276,6 +320,61 @@ class RigStats(BaseModel):
     median_guiding_rms_arcsec: float | None = None
     # None unless asked for with include_filters.
     filters: list[RigFilterStats] | None = None
+
+
+# --- Usable integration ----------------------------------------------------
+
+class IntegrationCuts(BaseModel):
+    """The quality cuts a usable-integration answer applied, as given."""
+
+    max_hfr: float | None = None
+    max_fwhm: float | None = None
+    max_eccentricity: float | None = None
+    min_stars: int | None = None
+    max_guiding_rms: float | None = None
+    max_airmass: float | None = None
+
+
+class IntegrationGroup(BaseModel):
+    """One telescope + camera + filter combination, by canonical name.
+
+    Every frame is exactly one of usable (passes every cut), rejected
+    (measured on every cut's metric, fails at least one) or unmeasured (no
+    value for at least one cut's metric). unmeasured_by_metric counts, per
+    cut given, the frames with no value for it; a frame missing two metrics
+    counts under both.
+    """
+
+    telescope: str | None = None
+    camera: str | None = None
+    filter: str | None = None
+    frames: int
+    integration_seconds: float
+    usable_frames: int
+    usable_seconds: float
+    rejected_frames: int
+    rejected_seconds: float
+    unmeasured_frames: int
+    unmeasured_seconds: float
+    unmeasured_by_metric: dict[str, int] = {}
+
+
+class TargetIntegration(BaseModel):
+    target_id: str
+    name: str
+    date_from: str | None = None
+    date_to: str | None = None
+    cuts: IntegrationCuts
+    frames: int
+    integration_seconds: float
+    usable_frames: int
+    usable_seconds: float
+    rejected_frames: int
+    rejected_seconds: float
+    unmeasured_frames: int
+    unmeasured_seconds: float
+    unmeasured_by_metric: dict[str, int] = {}
+    groups: list[IntegrationGroup] = []
 
 
 class V1TopTarget(BaseModel):

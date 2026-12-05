@@ -411,8 +411,10 @@ async def test_no_internal_keys_leak_anywhere(v1env):
         "/api/v1/targets?filters=Ha&date_from=2024-05-10&hfr_max=5",
         f"/api/v1/targets/{v1env.target}/frames?filter=Ha&sort_by=hfr&sort_dir=desc",
         f"/api/v1/targets/{v1env.target}/export",
+        f"/api/v1/targets/{v1env.target}/integration?max_hfr=2.5",
         "/api/v1/search?q=M%2042",
         "/api/v1/nights?year=2024",
+        "/api/v1/nights?year=2024&include_rigs=true",
         "/api/v1/stats",
         "/api/v1/guiding",
         "/api/v1/equipment",
@@ -600,6 +602,83 @@ async def test_frames_bad_filter_arguments(v1env):
         assert resp.status_code == 422, f"{query} -> {resp.status_code}: {resp.text}"
 
 
+@pytest.mark.asyncio
+async def test_frames_filtered_by_night_range(v1env):
+    base = f"/api/v1/targets/{v1env.target}/frames"
+    data = await _get_ok(f"{base}?date_from=2024-05-11", v1env.read)
+    assert data["total"] == 1 and data["items"][0]["session_date"] == "2024-05-11"
+
+    data = await _get_ok(f"{base}?date_to=2024-05-10", v1env.read)
+    assert data["total"] == 3
+    assert {r["session_date"] for r in data["items"]} == {"2024-05-10"}
+
+    # Both ends are inclusive.
+    data = await _get_ok(f"{base}?date_from=2024-05-10&date_to=2024-05-11", v1env.read)
+    assert data["total"] == 4
+
+    data = await _get_ok(f"{base}?date_from=2024-05-12", v1env.read)
+    assert data["total"] == 0 and data["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_frames_night_and_night_range_do_not_combine(v1env):
+    base = f"/api/v1/targets/{v1env.target}/frames"
+    for query in ("date=2024-05-10&date_from=2024-05-10",
+                  "date=2024-05-10&date_to=2024-05-11"):
+        resp = await _call("GET", f"{base}?{query}", v1env.read)
+        assert resp.status_code == 400, f"{query} -> {resp.status_code}: {resp.text}"
+
+    resp = await _call("GET", f"{base}?date_from=2024-05-11&date_to=2024-05-10", v1env.read)
+    assert resp.status_code == 400, resp.text
+
+    resp = await _call("GET", f"{base}?date_to=2024-02-31", v1env.read)
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == "date_to must be YYYY-MM-DD"
+
+    resp = await _call("GET", f"{base}?date_from=yesterday", v1env.read)
+    assert resp.status_code == 422, resp.text
+
+
+@pytest.mark.asyncio
+async def test_frames_carry_pointing_but_not_headers(v1env):
+    """ra / dec come from the header (decimal RA/DEC first, sexagesimal
+    OBJCTRA/OBJCTDEC otherwise) and rotator_angle from the rotator column;
+    the header itself never reaches the response."""
+    d3 = date(2024, 5, 12)
+    async with v1env.Session() as s:
+        for minute, headers, rotator in (
+            # Decimal wins even when the sexagesimal pair disagrees.
+            (0, {"RA": 83.8221, "DEC": -5.3911, "OBJCTRA": "00 00 00",
+                 "OBJCTDEC": "+00 00 00", "SITELAT": SITE_LAT}, 12.5),
+            (1, {"OBJCTRA": "05 35 17", "OBJCTDEC": "-05 23 28", "SITELAT": SITE_LAT}, 192.5),
+            (2, {"SITELAT": SITE_LAT, "SITELONG": SITE_LON}, None),
+        ):
+            s.add(_img(
+                resolved_target_id=TID_A, session_date=d3,
+                capture_date=datetime(2024, 5, 12, 21, minute, tzinfo=timezone.utc),
+                exposure_time=300.0, filter_used="Ha", raw_headers=headers,
+                rotator_position=rotator,
+            ))
+        await s.commit()
+
+    data = await _get_ok(f"/api/v1/targets/{v1env.target}/frames?date=2024-05-12", v1env.read)
+    decimal, sexagesimal, bare = data["items"]
+
+    assert decimal["ra"] == pytest.approx(83.8221)
+    assert decimal["dec"] == pytest.approx(-5.3911)
+    assert decimal["rotator_angle"] == 12.5
+
+    assert sexagesimal["ra"] == pytest.approx((5 + 35 / 60 + 17 / 3600) * 15)
+    assert sexagesimal["dec"] == pytest.approx(-(5 + 23 / 60 + 28 / 3600))
+    assert sexagesimal["rotator_angle"] == 192.5
+
+    assert bare["ra"] is None and bare["dec"] is None and bare["rotator_angle"] is None
+
+    keys = _all_keys(data)
+    _assert_no_leak(data, "frames with pointing")
+    assert not keys & {"raw_headers", "RA", "DEC", "OBJCTRA", "OBJCTDEC", "SITELAT", "SITELONG"}, keys
+
+
 # ---------------------------------------------------------------------------
 # Filtered target listing
 # ---------------------------------------------------------------------------
@@ -775,6 +854,119 @@ async def test_nights_returns_calendar_entries(v1env):
     night = next(r for r in rows if r["date"] == "2024-05-10")
     assert night["frames"] == 4  # 3 on M 42 + 1 on NGC 7000
     assert night["integration_seconds"] == pytest.approx(1020.0)
+
+
+async def _add_second_rig(Session):
+    """On D1, two 180 s frames of NGC 7000 from a second rig and a 60 s frame
+    of M 42 that names a telescope but no camera."""
+    async with Session() as s:
+        for i in range(2):
+            s.add(_img(
+                resolved_target_id=TID_B, session_date=D1,
+                capture_date=datetime(2024, 5, 10, 21, i, tzinfo=timezone.utc),
+                exposure_time=180.0, filter_used="L", camera="ASI533MC",
+                telescope="RedCat 51",
+            ))
+        s.add(_img(
+            resolved_target_id=TID_A, session_date=D1,
+            capture_date=datetime(2024, 5, 10, 22, 0, tzinfo=timezone.utc),
+            exposure_time=60.0, filter_used="L", camera=None, telescope="RedCat 51",
+        ))
+        await s.commit()
+
+
+@pytest.mark.asyncio
+async def test_nights_leave_rigs_out_unless_asked(v1env):
+    rows = await _get_ok("/api/v1/nights?year=2024", v1env.read)
+    assert rows and all(r["rigs"] is None for r in rows), rows
+
+
+@pytest.mark.asyncio
+async def test_nights_include_rigs_splits_each_night_by_rig(v1env):
+    await _add_second_rig(v1env.Session)
+
+    plain = await _get_ok("/api/v1/nights?year=2024", v1env.read)
+    rows = await _get_ok("/api/v1/nights?year=2024&include_rigs=true", v1env.read)
+    # Asking for rigs changes none of the night's own numbers.
+    assert [{k: r[k] for k in ("date", "frames", "integration_seconds", "targets")} for r in rows] == [
+        {k: r[k] for k in ("date", "frames", "integration_seconds", "targets")} for r in plain
+    ]
+
+    d1, d2 = rows
+    assert (d1["date"], d1["frames"], d1["integration_seconds"], d1["targets"]) == (
+        "2024-05-10", 7, 1440.0, 2,
+    )
+    assert d1["rigs"] == [
+        {"telescope": "Esprit 100", "camera": "ASI2600MM", "frames": 4,
+         "integration_seconds": 1020.0,
+         "targets": [
+             {"id": str(TID_A), "name": "M 42", "frames": 3, "integration_seconds": 900.0},
+             {"id": str(TID_B), "name": "NGC 7000", "frames": 1, "integration_seconds": 120.0},
+         ],
+         "unresolved_frames": 0, "unresolved_integration_seconds": 0},
+        {"telescope": "RedCat 51", "camera": "ASI533MC", "frames": 2,
+         "integration_seconds": 360.0,
+         "targets": [
+             {"id": str(TID_B), "name": "NGC 7000", "frames": 2, "integration_seconds": 360.0},
+         ],
+         "unresolved_frames": 0, "unresolved_integration_seconds": 0},
+        # Names no camera: still counted, so the rigs add up to the night.
+        {"telescope": "RedCat 51", "camera": None, "frames": 1,
+         "integration_seconds": 60.0,
+         "targets": [
+             {"id": str(TID_A), "name": "M 42", "frames": 1, "integration_seconds": 60.0},
+         ],
+         "unresolved_frames": 0, "unresolved_integration_seconds": 0},
+    ]
+
+    # The unresolved frame counts toward its rig but is listed under no target.
+    assert d2["rigs"] == [
+        {"telescope": "Esprit 100", "camera": "ASI2600MM", "frames": 2,
+         "integration_seconds": 360.0,
+         "targets": [
+             {"id": str(TID_A), "name": "M 42", "frames": 1, "integration_seconds": 300.0},
+         ],
+         "unresolved_frames": 1, "unresolved_integration_seconds": 60.0},
+    ]
+
+    for night in rows:
+        assert sum(g["frames"] for g in night["rigs"]) == night["frames"]
+        assert sum(g["integration_seconds"] for g in night["rigs"]) == pytest.approx(
+            night["integration_seconds"]
+        )
+        for g in night["rigs"]:
+            assert sum(t["frames"] for t in g["targets"]) + g["unresolved_frames"] == g["frames"]
+
+    # A telescope narrows every number, raw or canonical names as on /rigs.
+    redcat = await _get_ok("/api/v1/nights?year=2024&telescope=RedCat%2051&include_rigs=true", v1env.read)
+    assert [(r["date"], r["frames"], r["integration_seconds"]) for r in redcat] == [
+        ("2024-05-10", 3, 420.0),
+    ]
+    assert [(g["camera"], g["frames"]) for g in redcat[0]["rigs"]] == [("ASI533MC", 2), (None, 1)]
+    assert await _get_ok("/api/v1/nights?year=2024&camera=No%20Such%20Camera", v1env.read) == []
+
+
+@pytest.mark.asyncio
+async def test_nights_date_range(v1env):
+    # The seeded nights are long past the default 365-day window: a date
+    # range replaces that window rather than narrowing it.
+    one = await _get_ok("/api/v1/nights?date_from=2024-05-11&date_to=2024-05-11", v1env.read)
+    assert [(r["date"], r["frames"], r["integration_seconds"]) for r in one] == [
+        ("2024-05-11", 2, 360.0),
+    ]
+    since = await _get_ok("/api/v1/nights?date_from=2024-05-10", v1env.read)
+    assert [r["date"] for r in since] == ["2024-05-10", "2024-05-11"]
+    until = await _get_ok("/api/v1/nights?date_to=2024-05-10", v1env.read)
+    assert [r["date"] for r in until] == ["2024-05-10"]
+    # With a year the two intersect.
+    both = await _get_ok("/api/v1/nights?year=2024&date_to=2024-05-10", v1env.read)
+    assert [r["date"] for r in both] == ["2024-05-10"]
+    assert await _get_ok("/api/v1/nights?year=2023&date_from=2024-05-10", v1env.read) == []
+
+    resp = await _call("GET", "/api/v1/nights?date_from=2024-02-31", v1env.read)
+    assert resp.status_code == 400, resp.text
+    resp = await _call("GET", "/api/v1/nights?date_to=May-10", v1env.read)
+    assert resp.status_code == 422, resp.text
 
 
 @pytest.mark.asyncio
@@ -965,6 +1157,127 @@ async def test_rigs_unknown_name_gives_an_empty_list(v1env):
         "/api/v1/rigs?telescope=Esprit%20100&camera=No%20Such%20Camera", v1env.read
     ) == []
     assert len(await _get_ok("/api/v1/rigs?telescope=Esprit%20100", v1env.read)) == 1
+
+
+# ---------------------------------------------------------------------------
+# Usable integration
+# ---------------------------------------------------------------------------
+
+async def _second_rig(Session):
+    """Three 120 s L frames on M 42 from a second rig on D1: one measured
+    HFR, one 0 ("not measured") and one NULL. Plus a FLAT on the target,
+    which must count nowhere."""
+    async with Session() as s:
+        for i, hfr in enumerate([1.5, 0.0, None]):
+            s.add(_img(
+                resolved_target_id=TID_A, session_date=D1,
+                capture_date=datetime(2024, 5, 10, 21, i, tzinfo=timezone.utc),
+                exposure_time=120.0, filter_used="L", camera="ASI533MC",
+                telescope="RedCat 51", median_hfr=hfr,
+            ))
+        s.add(_img(
+            image_type="FLAT", resolved_target_id=TID_A, session_date=D1,
+            capture_date=datetime(2024, 5, 10, 18, 0, tzinfo=timezone.utc),
+            exposure_time=2.0, filter_used="L", camera="ASI533MC", telescope="RedCat 51",
+        ))
+        await s.commit()
+
+
+def _groups(data):
+    return [
+        (g["telescope"], g["camera"], g["filter"], g["frames"], g["integration_seconds"],
+         g["usable_frames"], g["usable_seconds"], g["rejected_frames"], g["unmeasured_frames"])
+        for g in data["groups"]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_integration_splits_per_rig_and_is_all_usable_without_cuts(v1env):
+    await _second_rig(v1env.Session)
+    data = await _get_ok(f"/api/v1/targets/{v1env.target}/integration", v1env.read)
+    _assert_no_leak(data, "integration")
+    assert (data["target_id"], data["name"]) == (v1env.target, "M 42")
+    # Most integration first. The FLAT and NGC 7000's frame count nowhere.
+    assert _groups(data) == [
+        ("Esprit 100", "ASI2600MM", "Ha", 4, 1200.0, 4, 1200.0, 0, 0),
+        ("RedCat 51", "ASI533MC", "L", 3, 360.0, 3, 360.0, 0, 0),
+    ]
+    assert (data["frames"], data["integration_seconds"]) == (7, 1560.0)
+    assert (data["usable_frames"], data["usable_seconds"]) == (7, 1560.0)
+    assert (data["rejected_frames"], data["unmeasured_frames"]) == (0, 0)
+    assert data["unmeasured_by_metric"] == {}
+    assert data["cuts"] == {
+        "max_hfr": None, "max_fwhm": None, "max_eccentricity": None,
+        "min_stars": None, "max_guiding_rms": None, "max_airmass": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_integration_cuts_reduce_usable_and_unmeasured_frames_never_pass(v1env):
+    await _second_rig(v1env.Session)
+    base = f"/api/v1/targets/{v1env.target}/integration"
+
+    # HFR 2.0 and 2.1 pass on the Esprit, 2.2 and 3.0 fail; on the RedCat the
+    # 0 and the NULL frame are unmeasured: not usable, but not rejected either.
+    data = await _get_ok(f"{base}?max_hfr=2.15", v1env.read)
+    assert _groups(data) == [
+        ("Esprit 100", "ASI2600MM", "Ha", 4, 1200.0, 2, 600.0, 2, 0),
+        ("RedCat 51", "ASI533MC", "L", 3, 360.0, 1, 120.0, 0, 2),
+    ]
+    assert (data["usable_frames"], data["usable_seconds"]) == (3, 720.0)
+    assert (data["rejected_frames"], data["rejected_seconds"]) == (2, 600.0)
+    assert (data["unmeasured_frames"], data["unmeasured_seconds"]) == (2, 240.0)
+    assert data["unmeasured_by_metric"] == {"hfr": 2}
+    assert data["groups"][1]["unmeasured_by_metric"] == {"hfr": 2}
+    assert data["cuts"]["max_hfr"] == 2.15
+
+    # Cuts combine with AND. The RedCat frames carry no FWHM at all.
+    data = await _get_ok(f"{base}?max_hfr=2.15&max_fwhm=1.85", v1env.read)
+    assert _groups(data) == [
+        ("Esprit 100", "ASI2600MM", "Ha", 4, 1200.0, 1, 300.0, 3, 0),
+        ("RedCat 51", "ASI533MC", "L", 3, 360.0, 0, 0.0, 0, 3),
+    ]
+    # Per metric, a frame missing both counts under both.
+    assert data["unmeasured_by_metric"] == {"hfr": 2, "fwhm": 3}
+
+    # No seeded frame has a star count or guiding RMS: nothing is usable.
+    for cut in ("min_stars=1", "max_guiding_rms=5"):
+        data = await _get_ok(f"{base}?{cut}", v1env.read)
+        assert (data["frames"], data["usable_frames"], data["unmeasured_frames"]) == (7, 0, 7), cut
+        assert data["rejected_frames"] == 0, cut
+
+
+@pytest.mark.asyncio
+async def test_integration_narrowed_by_date_rig_and_filter(v1env):
+    await _second_rig(v1env.Session)
+    base = f"/api/v1/targets/{v1env.target}/integration"
+
+    data = await _get_ok(f"{base}?date_from=2024-05-11", v1env.read)
+    assert _groups(data) == [("Esprit 100", "ASI2600MM", "Ha", 1, 300.0, 1, 300.0, 0, 0)]
+    assert (data["date_from"], data["date_to"]) == ("2024-05-11", None)
+
+    # Both ends inclusive.
+    data = await _get_ok(f"{base}?date_from=2024-05-10&date_to=2024-05-10", v1env.read)
+    assert [(g["telescope"], g["frames"]) for g in data["groups"]] == [
+        ("Esprit 100", 3), ("RedCat 51", 3),
+    ]
+
+    data = await _get_ok(f"{base}?telescope=RedCat%2051", v1env.read)
+    assert [(g["telescope"], g["frames"]) for g in data["groups"]] == [("RedCat 51", 3)]
+    data = await _get_ok(f"{base}?filter=Ha", v1env.read)
+    assert [(g["filter"], g["frames"]) for g in data["groups"]] == [("Ha", 4)]
+    data = await _get_ok(f"{base}?camera=No%20Such%20Camera", v1env.read)
+    assert data["groups"] == [] and data["frames"] == 0
+
+
+@pytest.mark.asyncio
+async def test_integration_rejects_bad_dates_and_unknown_targets(v1env):
+    base = f"/api/v1/targets/{v1env.target}/integration"
+    for query in ("date_from=2024-02-31", "date_from=2024-05-11&date_to=2024-05-10"):
+        resp = await _call("GET", f"{base}?{query}", v1env.read)
+        assert resp.status_code == 400, f"{query}: {resp.text}"
+    resp = await _call("GET", f"/api/v1/targets/{uuid.uuid4()}/integration", v1env.read)
+    assert resp.status_code == 404, resp.text
 
 
 # ---------------------------------------------------------------------------
@@ -1279,6 +1592,7 @@ V1_PATHS = {
     "/targets/{target_id}",
     "/targets/{target_id}/export",
     "/targets/{target_id}/frames",
+    "/targets/{target_id}/integration",
     "/targets/{target_id}/notes",
     "/targets/{target_id}/notes/append",
     "/targets/{target_id}/point/nina",

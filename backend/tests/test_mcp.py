@@ -939,6 +939,82 @@ async def test_frames_reject_bad_sort_and_range_arguments(env):
 
 
 @pytest.mark.asyncio
+async def test_frames_by_night_range(env):
+    out = await _tool_ok(env.read, "list_target_frames", {
+        "target_id": env.target, "date_from": str(D2), "fields": ["session_date"],
+    })
+    assert out["total"] == 1 and out["items"] == [{"session_date": str(D2)}]
+
+    out = await _tool_ok(env.read, "list_target_frames", {
+        "target_id": env.target, "date_from": str(D1), "date_to": str(D1),
+        "fields": ["session_date"],
+    })
+    assert out["total"] == 2
+
+    out = await _tool_ok(env.read, "list_target_frames", {
+        "target_id": env.target, "date_to": str(D2), "fields": ["session_date"],
+    })
+    assert out["total"] == 3
+
+
+@pytest.mark.asyncio
+async def test_frames_night_and_night_range_do_not_combine(env):
+    result = await _tool(env.read, "list_target_frames", {
+        "target_id": env.target, "date": str(D1), "date_from": str(D1),
+    })
+    assert result["isError"] is True
+    assert "date_from" in result["content"][0]["text"]
+
+    result = await _tool(env.read, "list_target_frames", {
+        "target_id": env.target, "date": str(D1), "date_to": str(D2),
+    })
+    assert result["isError"] is True
+
+
+@pytest.mark.asyncio
+async def test_frames_pointing_is_opt_in_and_headers_stay_hidden(env):
+    d3 = date(2024, 5, 12)
+    async with env.Session() as s:
+        for minute, headers, rotator in (
+            (0, {"RA": 83.8221, "DEC": -5.3911, "SITELAT": "33.1"}, 90.0),
+            (1, {"OBJCTRA": "05 35 17", "OBJCTDEC": "-05 23 28", "SITELAT": "33.1"}, 270.0),
+            (2, {"SITELAT": "33.1", "SITELONG": "-96.8"}, None),
+        ):
+            s.add(Image(
+                id=uuid.uuid4(), file_path=f"/data/{uuid.uuid4()}.fits",
+                file_name="x.fits", image_type="LIGHT", raw_headers=headers,
+                resolved_target_id=TID, session_date=d3,
+                capture_date=datetime(2024, 5, 12, 21, minute, tzinfo=timezone.utc),
+                exposure_time=300.0, filter_used="Ha", rotator_position=rotator,
+            ))
+        await s.commit()
+
+    # Not in the default columns: a model asks for pointing when it needs it.
+    default = await _tool_ok(env.read, "list_target_frames",
+                             {"target_id": env.target, "date": str(d3)})
+    assert all(not {"ra", "dec", "rotator_angle"} & set(f) for f in default["items"])
+
+    out = await _tool_ok(env.read, "list_target_frames", {
+        "target_id": env.target, "date": str(d3),
+        "fields": ["ra", "dec", "rotator_angle"],
+    })
+    decimal, sexagesimal, bare = out["items"]
+    assert decimal["ra"] == pytest.approx(83.8221)
+    assert decimal["dec"] == pytest.approx(-5.3911)
+    assert decimal["rotator_angle"] == 90.0
+    assert sexagesimal["ra"] == pytest.approx((5 + 35 / 60 + 17 / 3600) * 15)
+    assert sexagesimal["dec"] == pytest.approx(-(5 + 23 / 60 + 28 / 3600))
+    assert sexagesimal["rotator_angle"] == 270.0
+    # Nulls are dropped, so a frame with no pointing has none of the keys.
+    assert bare == {}
+    assert not _all_keys(out) & {"RA", "DEC", "OBJCTRA", "OBJCTDEC", "SITELAT", "SITELONG"}
+
+    # The tool tells a model the pointing columns exist.
+    schema = TOOLS["list_target_frames"].describe()["inputSchema"]
+    assert "rotator_angle" in json.dumps(schema)
+
+
+@pytest.mark.asyncio
 async def test_list_targets_filtered_totals_cover_matching_frames(env):
     page = await _tool_ok(env.read, "list_targets")
     assert page["totals_scope"] == "all_frames"
@@ -1057,12 +1133,104 @@ async def test_rig_stats(env):
 
 
 @pytest.mark.asyncio
+async def test_list_nights_by_date_with_rigs(env):
+    plain = (await _tool_ok(env.read, "list_nights", {"date_from": str(D1), "date_to": str(D1)}))["items"]
+    # Without include_rigs there is no rigs key at all, not a null.
+    assert plain == [{"date": str(D1), "integration_seconds": 600.0, "targets": 1, "frames": 2}]
+
+    async with env.Session() as s:
+        s.add(Image(
+            id=uuid.uuid4(), file_path=f"/data/{uuid.uuid4()}.fits",
+            file_name="x.fits", image_type="LIGHT", raw_headers={},
+            resolved_target_id=TID, session_date=D1,
+            capture_date=datetime(2024, 5, 10, 22, 0, tzinfo=timezone.utc),
+            exposure_time=120.0, filter_used="L", camera="ASI533MC", telescope="RedCat 51",
+        ))
+        await s.commit()
+
+    nights = (await _tool_ok(env.read, "list_nights", {
+        "date_from": str(D1), "date_to": str(D1), "include_rigs": True,
+    }))["items"]
+    assert nights == [{
+        "date": str(D1), "integration_seconds": 720.0, "targets": 1, "frames": 3,
+        "rigs": [
+            {"telescope": "Esprit 100", "camera": "ASI2600", "frames": 2,
+             "integration_seconds": 600.0,
+             "targets": [{"id": env.target, "name": "M 42", "frames": 2, "integration_seconds": 600.0}],
+             "unresolved_frames": 0, "unresolved_integration_seconds": 0},
+            {"telescope": "RedCat 51", "camera": "ASI533MC", "frames": 1,
+             "integration_seconds": 120.0,
+             "targets": [{"id": env.target, "name": "M 42", "frames": 1, "integration_seconds": 120.0}],
+             "unresolved_frames": 0, "unresolved_integration_seconds": 0},
+        ],
+    }]
+    rigs = nights[0]["rigs"]
+    assert sum(g["frames"] for g in rigs) == nights[0]["frames"]
+    assert sum(g["integration_seconds"] for g in rigs) == nights[0]["integration_seconds"]
+
+    redcat = (await _tool_ok(env.read, "list_nights", {"year": 2024, "telescope": "RedCat 51"}))["items"]
+    assert [(n["date"], n["frames"]) for n in redcat] == [(str(D1), 1)]
+
+    result = await _tool(env.read, "list_nights", {"date_from": "10 May 2024"})
+    assert result["isError"] is True
+
+
+@pytest.mark.asyncio
 async def test_rig_stats_descriptions_carry_the_unit_caveats():
     """A model comparing two rigs reads only the description, so the two
     things that make the comparison wrong have to be in it."""
     description = TOOLS["get_rig_stats"].description
     assert "pixels" in description and "plate scale" in description
     assert "fwhm_frame_count" in description
+
+
+@pytest.mark.asyncio
+async def test_target_integration(env):
+    assert "get_target_integration" in {
+        t["name"] for t in (await _rpc(env.read, "tools/list"))["result"]["tools"]
+    }
+
+    # HFR 2, 3 and 4: the inclusive cut keeps two. Unset cuts are dropped.
+    data = await _tool_ok(env.read, "get_target_integration", {
+        "target_id": env.target, "max_hfr": 3.0,
+    })
+    group = {
+        "telescope": "Esprit 100", "camera": "ASI2600", "filter": "Ha",
+        "frames": 3, "integration_seconds": 900.0,
+        "usable_frames": 2, "usable_seconds": 600.0,
+        "rejected_frames": 1, "rejected_seconds": 300.0,
+        "unmeasured_frames": 0, "unmeasured_seconds": 0.0,
+        "unmeasured_by_metric": {"hfr": 0},
+    }
+    assert data == {
+        "target_id": env.target, "name": "M 42", "cuts": {"max_hfr": 3.0},
+        **{k: v for k, v in group.items() if k not in ("telescope", "camera", "filter")},
+        "groups": [group],
+    }
+
+    # One night; every frame has 500 stars, so min_stars=600 passes none.
+    data = await _tool_ok(env.read, "get_target_integration", {
+        "target_id": env.target, "date_from": str(D2), "date_to": str(D2), "min_stars": 600,
+    })
+    assert (data["frames"], data["usable_frames"], data["rejected_frames"], data["unmeasured_frames"]) == (1, 0, 1, 0)
+
+    # No guiding RMS was seeded: unmeasured frames are never usable.
+    data = await _tool_ok(env.read, "get_target_integration", {
+        "target_id": env.target, "max_guiding_rms": 1.0,
+    })
+    assert (data["usable_frames"], data["rejected_frames"], data["unmeasured_frames"]) == (0, 0, 3)
+    assert data["unmeasured_by_metric"] == {"guiding_rms": 3}
+
+    result = await _tool(env.read, "get_target_integration", {"target_id": str(uuid.uuid4())})
+    assert result["isError"] is True
+    assert "not found" in result["content"][0]["text"].lower()
+
+
+@pytest.mark.asyncio
+async def test_target_integration_description_explains_the_per_rig_split():
+    description = TOOLS["get_target_integration"].description
+    assert "pixels" in description and "per rig" in description
+    assert "list_target_frames" in description and "unmeasured" in description
 
 
 @pytest.mark.asyncio

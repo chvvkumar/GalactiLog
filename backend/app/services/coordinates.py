@@ -51,3 +51,28 @@ def _parse_ra(value) -> float | None:
         return (h + m / 60 + sec / 3600) * 15
     except (ValueError, IndexError):
         return None
+
+
+def frame_coords(header: dict | None) -> tuple[float, float] | None:
+    """Extract (ra_deg, dec_deg) from one frame's headers.
+
+    Prefer decimal RA/DEC; fall back to sexagesimal OBJCTRA/OBJCTDEC.
+    Returns None if neither pair yields a valid coordinate. Only the four
+    keys RA, DEC, OBJCTRA and OBJCTDEC are read, so a caller may pass a dict
+    holding just those.
+    """
+    if not header:
+        return None
+    ra = _parse_ra(header.get("RA"))
+    dec = _parse_coord(header.get("DEC"))
+    if ra is None:
+        ra = _parse_ra(header.get("OBJCTRA"))
+    if dec is None:
+        dec = _parse_coord(header.get("OBJCTDEC"))
+    if ra is None or dec is None:
+        return None
+    # Guard against obviously invalid values.
+    if not (-90.0 <= dec <= 90.0):
+        return None
+    ra = ra % 360.0
+    return ra, dec

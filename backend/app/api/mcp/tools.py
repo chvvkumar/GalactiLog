@@ -209,11 +209,21 @@ class ListTargetFramesArgs(_Args):
         description=(
             "Columns to return per frame. Ask only for what the question needs: "
             "a target can have thousands of frames. Defaults to "
-            + ", ".join(_DEFAULT_FRAME_FIELDS) + "."
+            + ", ".join(_DEFAULT_FRAME_FIELDS) + ". "
+            "Pointing is available on request: ra / dec (frame centre, J2000 "
+            "degrees) and rotator_angle (the rotator's mechanical angle from the "
+            "header, not a plate-solved position angle); together they group "
+            "frames into framings or mosaic panels."
         ),
     )
     date: str | None = Field(
         None, pattern=_DATE, description="Only this session night, YYYY-MM-DD, from list_target_sessions.",
+    )
+    date_from: str | None = Field(
+        None, pattern=_DATE, description="Only nights on or after this, YYYY-MM-DD. Not with `date`.",
+    )
+    date_to: str | None = Field(
+        None, pattern=_DATE, description="Only nights on or before this, YYYY-MM-DD. Not with `date`.",
     )
     filter: str | None = Field(None, min_length=1, max_length=50, description="Only this filter, e.g. 'Ha'.")
     sort_by: FrameSort = Field(
@@ -232,11 +242,18 @@ class ListTargetFramesArgs(_Args):
             raise ValueError("min_value and max_value need `metric` to say what they bound")
         return self
 
+    @model_validator(mode="after")
+    def _one_night_or_a_range(self):
+        if self.date is not None and (self.date_from is not None or self.date_to is not None):
+            raise ValueError("give either `date` or `date_from` / `date_to`, not both")
+        return self
+
 
 async def list_target_frames(a: ListTargetFramesArgs, session: AsyncSession, key: ApiKey) -> dict:
     page = await v1.list_target_frames(
         target_id=a.target_id, page=a.page, page_size=a.page_size,
-        date=a.date, filter=a.filter, sort_by=a.sort_by, sort_dir=a.sort_dir,
+        date=a.date, date_from=a.date_from, date_to=a.date_to,
+        filter=a.filter, sort_by=a.sort_by, sort_dir=a.sort_dir,
         metric=a.metric, min_value=a.min_value, max_value=a.max_value,
         session=session,
     )
@@ -269,11 +286,31 @@ async def get_acquisition_export(a: ExportArgs, session: AsyncSession, key: ApiK
 
 
 class ListNightsArgs(_Args):
-    year: int | None = Field(None, ge=1990, le=2200, description="Only this year. Omit for every year.")
+    year: int | None = Field(
+        None, ge=1990, le=2200,
+        description="Only this year. With no year and no dates, the last 365 days.",
+    )
+    date_from: str | None = Field(None, pattern=_DATE, description="Only nights on or after this, YYYY-MM-DD.")
+    date_to: str | None = Field(None, pattern=_DATE, description="Only nights on or before this, YYYY-MM-DD.")
+    telescope: str | None = Field(
+        None, min_length=1, max_length=255,
+        description="Only frames from this telescope, by a name from list_equipment.",
+    )
+    camera: str | None = Field(
+        None, min_length=1, max_length=255,
+        description="Only frames from this camera, by a name from list_equipment.",
+    )
+    include_rigs: bool = Field(
+        False, description="Also say what each telescope + camera pair got each night, per target.",
+    )
 
 
 async def list_nights(a: ListNightsArgs, session: AsyncSession, key: ApiKey) -> dict:
-    nights = await v1.list_nights(year=a.year, session=session)
+    nights = await v1.list_nights(
+        year=a.year, date_from=a.date_from, date_to=a.date_to,
+        telescope=a.telescope, camera=a.camera,
+        include_rigs=a.include_rigs, session=session,
+    )
     return {"items": [_dump(n) for n in nights]}
 
 
@@ -309,6 +346,45 @@ async def get_rig_stats(a: RigStatsArgs, session: AsyncSession, key: ApiKey) -> 
         include_filters=a.include_filters, session=session,
     )
     return {"items": [_dump(r) for r in rigs]}
+
+
+class TargetIntegrationArgs(_Args):
+    target_id: uuid.UUID = Field(description="Target id from search_targets or list_targets.")
+    date_from: str | None = Field(None, pattern=_DATE, description="Only nights on or after this, YYYY-MM-DD.")
+    date_to: str | None = Field(None, pattern=_DATE, description="Only nights on or before this, YYYY-MM-DD.")
+    telescope: str | None = Field(
+        None, min_length=1, max_length=255, description="Only this telescope, by a name from list_equipment.",
+    )
+    camera: str | None = Field(
+        None, min_length=1, max_length=255, description="Only this camera, by a name from list_equipment.",
+    )
+    filter: str | None = Field(None, min_length=1, max_length=50, description="Only this filter, e.g. 'Ha'.")
+    max_hfr: float | None = Field(
+        None, description="Usable only at or below this HFR, in PIXELS: choose it per rig.",
+    )
+    max_fwhm: float | None = Field(None, description="Usable only at or below this FWHM, arcseconds.")
+    max_eccentricity: float | None = Field(None, description="Usable only at or below this eccentricity.")
+    min_stars: int | None = Field(None, description="Usable only with at least this many detected stars.")
+    max_guiding_rms: float | None = Field(
+        None, description="Usable only at or below this total guiding RMS, arcseconds.",
+    )
+    max_airmass: float | None = Field(None, description="Usable only at or below this airmass.")
+
+
+async def get_target_integration(a: TargetIntegrationArgs, session: AsyncSession, key: ApiKey) -> dict:
+    out = await v1.get_target_integration(
+        target_id=a.target_id, date_from=a.date_from, date_to=a.date_to,
+        telescope=a.telescope, camera=a.camera, filter=a.filter,
+        max_hfr=a.max_hfr, max_fwhm=a.max_fwhm, max_eccentricity=a.max_eccentricity,
+        min_stars=a.min_stars, max_guiding_rms=a.max_guiding_rms, max_airmass=a.max_airmass,
+        session=session,
+    )
+    data = _dump(out)
+    # With no cuts the per-metric counts are empty on every group: noise.
+    for obj in (data, *data.get("groups", [])):
+        if not obj.get("unmeasured_by_metric"):
+            obj.pop("unmeasured_by_metric", None)
+    return data
 
 
 class ListMosaicsArgs(_Args):
@@ -525,10 +601,12 @@ _TOOLS = [
     Tool("list_target_frames", "List a target's frames",
          "Per-frame measurements for a target's light frames, paged, in "
          "capture order unless `sort_by` says otherwise. Narrow to one night "
-         "with `date` or one filter with `filter`, and to a range of one "
+         "with `date` or a range of nights with `date_from` / `date_to`, to "
+         "one filter with `filter`, and to a range of one "
          "measurement with `metric` plus `min_value` / `max_value`; a range "
          "drops frames where that measurement is null. Choose the columns "
-         "with `fields`.",
+         "with `fields`; ra, dec and rotator_angle give each frame's pointing "
+         "for grouping frames into framings.",
          ListTargetFramesArgs, list_target_frames),
     Tool("get_acquisition_export", "Get acquisition table",
          "AstroBin-style acquisition summary for a target: one row per night "
@@ -536,7 +614,15 @@ _TOOLS = [
          ExportArgs, get_acquisition_export),
     Tool("list_nights", "List imaging nights",
          "The imaging calendar: every night with integration seconds, targets "
-         "and frames. Optionally one year.",
+         "and frames, oldest first. Without `year` or dates it covers the last "
+         "365 days; `year`, `date_from` and `date_to` (YYYY-MM-DD, inclusive) "
+         "combine, so date_from = date_to picks one night. `telescope` / "
+         "`camera` count only that equipment's frames. `include_rigs` adds "
+         "`rigs` per night: frames and integration seconds per telescope + "
+         "camera pair, with the targets each imaged. A rig without a "
+         "`telescope` or `camera` is frames that do not name one; "
+         "`unresolved_frames` are frames matched to no target. A night's "
+         "rigs add up to its totals.",
          ListNightsArgs, list_nights),
     Tool("get_library_stats", "Get library statistics",
          "Whole-library overview: totals, top targets, integration per filter, "
@@ -563,6 +649,25 @@ _TOOLS = [
          "on. Narrow with `telescope` / `camera` (an unknown name gives an "
          "empty list); `include_filters` adds a per-filter breakdown.",
          RigStatsArgs, get_rig_stats),
+    Tool("get_target_integration", "Get a target's usable integration",
+         "A target's light-frame integration per telescope + camera + filter, "
+         "raw and after quality cuts: frames and seconds, then usable_frames "
+         "and usable_seconds for the frames passing EVERY cut given (max_hfr, "
+         "max_fwhm, max_eccentricity, min_stars, max_guiding_rms, "
+         "max_airmass), plus overall totals. This is the tool for 'how many "
+         "usable hours' questions; do not page list_target_frames to count "
+         "them. HFR is in pixels, so the same value means different seeing on "
+         "rigs with different plate scales: that is why results are per rig, "
+         "and a max_hfr cut is best chosen for one rig (narrow with "
+         "`telescope` / `camera`). FWHM and guiding RMS are arcseconds. Every "
+         "frame is exactly one of usable, rejected (measured, failed a cut) or "
+         "unmeasured (no value for a cut's metric, so NOT counted as usable). "
+         "Rigs that never recorded a metric show up as unmeasured, not "
+         "rejected: report those as unmeasured rather than bad. "
+         "unmeasured_by_metric names the metric each was missing. A 0 HFR, "
+         "FWHM, eccentricity or guiding RMS counts as no value. Narrow with "
+         "date_from / date_to (inclusive) and `filter`.",
+         TargetIntegrationArgs, get_target_integration),
     Tool("list_mosaics", "List mosaics",
          "Mosaic projects with panel count, totals and completion percentage.",
          ListMosaicsArgs, list_mosaics),
