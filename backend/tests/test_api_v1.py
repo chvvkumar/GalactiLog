@@ -32,6 +32,7 @@ from app.main import app
 from app.database import get_session
 from app.api.deps import get_current_user, require_admin
 from app.models import Image, Target
+from app.models.catalog_membership import TargetCatalogMembership
 from app.models.mosaic import Mosaic
 from app.models.mosaic_panel import MosaicPanel
 from app.models.user import User, UserRole
@@ -405,11 +406,17 @@ async def test_no_internal_keys_leak_anywhere(v1env):
         f"/api/v1/targets/{v1env.target}/sessions",
         f"/api/v1/targets/{v1env.target}/sessions/2024-05-10",
         f"/api/v1/targets/{v1env.target}/frames",
+        # The filtered forms go through the same projection, but through
+        # more of the listing service's SQL.
+        "/api/v1/targets?filters=Ha&date_from=2024-05-10&hfr_max=5",
+        f"/api/v1/targets/{v1env.target}/frames?filter=Ha&sort_by=hfr&sort_dir=desc",
         f"/api/v1/targets/{v1env.target}/export",
         "/api/v1/search?q=M%2042",
         "/api/v1/nights?year=2024",
         "/api/v1/stats",
         "/api/v1/guiding",
+        "/api/v1/equipment",
+        "/api/v1/rigs?include_filters=true",
         "/api/v1/mosaics",
         f"/api/v1/mosaics/{v1env.mosaic}",
         "/api/v1/scan/status",
@@ -463,6 +470,286 @@ async def test_frames_endpoint_rows_and_pagination(v1env):
     assert len(page["items"]) == 1
 
 
+# ---------------------------------------------------------------------------
+# Frame filtering and sorting
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_frames_default_order_is_capture_time_ascending(v1env):
+    """The new sort parameters must not move anything when they are absent."""
+    data = await _get_ok(f"/api/v1/targets/{v1env.target}/frames", v1env.read)
+    assert [r["hfr"] for r in data["items"]] == [2.0, 2.2, 2.1, 3.0]
+
+
+@pytest.mark.asyncio
+async def test_frames_filtered_by_night(v1env):
+    data = await _get_ok(f"/api/v1/targets/{v1env.target}/frames?date=2024-05-11", v1env.read)
+    assert data["total"] == 1
+    assert [r["session_date"] for r in data["items"]] == ["2024-05-11"]
+    assert data["items"][0]["hfr"] == 3.0
+
+    # `total` is the filtered total, so a client's page loop ends where the
+    # filtered rows do.
+    page = await _get_ok(
+        f"/api/v1/targets/{v1env.target}/frames?date=2024-05-10&page_size=2", v1env.read)
+    assert page["total"] == 3 and len(page["items"]) == 2
+
+
+@pytest.mark.asyncio
+async def test_frames_filtered_by_filter(v1env):
+    data = await _get_ok(f"/api/v1/targets/{v1env.target}/frames?filter=Ha", v1env.read)
+    assert data["total"] == 4
+
+    data = await _get_ok(f"/api/v1/targets/{v1env.target}/frames?filter=OIII", v1env.read)
+    assert data["total"] == 0 and data["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_frames_filter_follows_aliases_both_ways(v1env):
+    """A frame stored under an alias is found by the canonical name, labelled
+    with it, and found again when the alias itself is asked for."""
+    async with v1env.Session() as s:
+        row = await s.get(UserSettings, SETTINGS_ROW_ID)
+        row.filters = {"Ha": {"color": "#ff0000", "aliases": ["H-alpha"]}}
+        s.add(_img(
+            resolved_target_id=TID_A, session_date=D2,
+            capture_date=datetime(2024, 5, 11, 21, 0, tzinfo=timezone.utc),
+            exposure_time=300.0, filter_used="H-alpha", median_hfr=2.5,
+        ))
+        await s.commit()
+    invalidate_alias_cache()
+
+    for asked in ("Ha", "H-alpha"):
+        data = await _get_ok(f"/api/v1/targets/{v1env.target}/frames?filter={asked}", v1env.read)
+        assert data["total"] == 5, asked
+        assert {r["filter"] for r in data["items"]} == {"Ha"}, asked
+
+    # Unfiltered rows carry the canonical name too.
+    data = await _get_ok(f"/api/v1/targets/{v1env.target}/frames", v1env.read)
+    assert {r["filter"] for r in data["items"]} == {"Ha"}
+
+
+@pytest.mark.asyncio
+async def test_frames_sorted_by_metric_with_nulls_last(v1env):
+    async with v1env.Session() as s:
+        # Captured before every other frame, with no HFR: first by capture
+        # time, and last by HFR in either direction.
+        s.add(_img(
+            resolved_target_id=TID_A, session_date=D1,
+            capture_date=datetime(2024, 5, 10, 19, 0, tzinfo=timezone.utc),
+            exposure_time=300.0, filter_used="Ha", median_hfr=None,
+        ))
+        await s.commit()
+
+    base = f"/api/v1/targets/{v1env.target}/frames"
+    desc = await _get_ok(f"{base}?sort_by=hfr&sort_dir=desc", v1env.read)
+    assert [r["hfr"] for r in desc["items"]] == [3.0, 2.2, 2.1, 2.0, None]
+
+    asc = await _get_ok(f"{base}?sort_by=hfr", v1env.read)
+    assert [r["hfr"] for r in asc["items"]] == [2.0, 2.1, 2.2, 3.0, None]
+
+    # Paging a sorted list neither repeats nor skips a frame.
+    ids = []
+    for page in (1, 2, 3):
+        got = await _get_ok(f"{base}?sort_by=fwhm_arcsec&sort_dir=desc&page_size=2&page={page}", v1env.read)
+        ids += [r["id"] for r in got["items"]]
+    assert len(ids) == 5 and len(set(ids)) == 5
+
+
+@pytest.mark.asyncio
+async def test_frames_metric_range_is_inclusive_and_drops_nulls(v1env):
+    async with v1env.Session() as s:
+        s.add(_img(
+            resolved_target_id=TID_A, session_date=D1,
+            capture_date=datetime(2024, 5, 10, 19, 0, tzinfo=timezone.utc),
+            exposure_time=300.0, filter_used="Ha", median_hfr=None,
+        ))
+        await s.commit()
+
+    base = f"/api/v1/targets/{v1env.target}/frames"
+    data = await _get_ok(f"{base}?metric=hfr&min_value=2.1&max_value=2.2", v1env.read)
+    assert data["total"] == 2
+    assert [r["hfr"] for r in data["items"]] == [2.2, 2.1]  # still capture order
+
+    # One bound is enough, and the frame with no HFR is not "at most 2.0".
+    data = await _get_ok(f"{base}?metric=hfr&max_value=2.0", v1env.read)
+    assert [r["hfr"] for r in data["items"]] == [2.0]
+
+    # The range and the sort are independent columns.
+    data = await _get_ok(f"{base}?metric=fwhm_arcsec&min_value=1.9&sort_by=hfr&sort_dir=desc", v1env.read)
+    assert [r["hfr"] for r in data["items"]] == [3.0, 2.2, 2.1]
+
+
+@pytest.mark.asyncio
+async def test_frames_bad_filter_arguments(v1env):
+    base = f"/api/v1/targets/{v1env.target}/frames"
+
+    resp = await _call("GET", f"{base}?date=2024-02-31", v1env.read)
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == "date must be YYYY-MM-DD"
+
+    resp = await _call("GET", f"{base}?min_value=2", v1env.read)
+    assert resp.status_code == 400, resp.text
+    resp = await _call("GET", f"{base}?max_value=2", v1env.read)
+    assert resp.status_code == 400, resp.text
+
+    # Names outside the fixed column map never reach the query.
+    for query in ("sort_by=file_path", "sort_by=raw_headers", "metric=capture_time&min_value=1",
+                  "sort_dir=sideways", "date=yesterday"):
+        resp = await _call("GET", f"{base}?{query}", v1env.read)
+        assert resp.status_code == 422, f"{query} -> {resp.status_code}: {resp.text}"
+
+
+# ---------------------------------------------------------------------------
+# Filtered target listing
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_targets_unfiltered_totals_cover_all_frames(v1env):
+    data = await _get_ok("/api/v1/targets", v1env.read)
+    assert data["totals_scope"] == "all_frames"
+
+
+@pytest.mark.asyncio
+async def test_targets_filtered_by_filter(v1env):
+    data = await _get_ok("/api/v1/targets?filters=OIII", v1env.read)
+    assert data["total"] == 1 and data["totals_scope"] == "matching_frames"
+    assert [t["name"] for t in data["items"]] == ["NGC 7000"]
+
+    # Any-of, and the unresolved Ha frame still does not become a target.
+    data = await _get_ok("/api/v1/targets?filters=Ha,OIII", v1env.read)
+    assert data["total"] == 2
+
+    # A name nobody used matches nothing; it is not an error.
+    data = await _get_ok("/api/v1/targets?filters=Lum", v1env.read)
+    assert data["total"] == 0 and data["items"] == []
+    assert data["totals_scope"] == "matching_frames"
+
+    data = await _get_ok("/api/v1/targets?camera=NoSuchCamera", v1env.read)
+    assert data["total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_targets_date_range_totals_cover_matching_frames_only(v1env):
+    data = await _get_ok("/api/v1/targets?date_from=2024-05-11&date_to=2024-05-11", v1env.read)
+    assert data["totals_scope"] == "matching_frames"
+    assert [t["name"] for t in data["items"]] == ["M 42"] and data["total"] == 1
+    entry = data["items"][0]
+    # One of M 42's four frames falls on that night.
+    assert entry["total_frames"] == 1
+    assert entry["total_integration_seconds"] == pytest.approx(300.0)
+    assert entry["filter_totals"] == {"Ha": pytest.approx(300.0)}
+    assert entry["first_night"] == entry["last_night"] == "2024-05-11"
+
+    data = await _get_ok("/api/v1/targets?date_to=2024-05-10", v1env.read)
+    by_name = {t["name"]: t for t in data["items"]}
+    assert set(by_name) == {"M 42", "NGC 7000"}
+    assert by_name["M 42"]["total_frames"] == 3
+
+
+@pytest.mark.asyncio
+async def test_targets_metric_range_compares_the_target_average(v1env):
+    # M 42 averages (2.0 + 2.2 + 2.1 + 3.0) / 4 = 2.325; NGC 7000 has no HFR
+    # at all and so is in no range.
+    data = await _get_ok("/api/v1/targets?hfr_min=2.3&hfr_max=2.4", v1env.read)
+    assert [t["name"] for t in data["items"]] == ["M 42"] and data["total"] == 1
+    # A range chooses targets; the chosen target's totals stay whole.
+    assert data["totals_scope"] == "all_frames"
+    assert data["items"][0]["total_frames"] == 4
+
+    data = await _get_ok("/api/v1/targets?hfr_max=2.2", v1env.read)
+    assert data["total"] == 0
+
+    # Combined with a frame filter the average is over the matching frames:
+    # the first night alone averages 2.1, the second 3.0.
+    data = await _get_ok("/api/v1/targets?date_to=2024-05-10&hfr_max=2.2", v1env.read)
+    assert [t["name"] for t in data["items"]] == ["M 42"]
+    assert data["items"][0]["total_frames"] == 3
+    assert data["totals_scope"] == "matching_frames"
+
+    data = await _get_ok("/api/v1/targets?date_to=2024-05-10&hfr_min=2.9", v1env.read)
+    assert data["total"] == 0
+
+    data = await _get_ok("/api/v1/targets?fwhm_min=2.0&fwhm_max=2.2", v1env.read)
+    assert [t["name"] for t in data["items"]] == ["M 42"]  # 2.075 arcsec
+
+
+@pytest.mark.asyncio
+async def test_targets_filtered_by_object_type_and_catalog(v1env):
+    async with v1env.Session() as s:
+        (await s.get(Target, TID_B)).object_type = "G"
+        s.add(TargetCatalogMembership(
+            target_id=TID_B, catalog_name="caldwell", catalog_number="20",
+        ))
+        await s.commit()
+
+    data = await _get_ok("/api/v1/targets?object_type=Galaxy", v1env.read)
+    assert [t["name"] for t in data["items"]] == ["NGC 7000"]
+    assert data["totals_scope"] == "all_frames"
+
+    data = await _get_ok("/api/v1/targets?object_type=Star,Galaxy", v1env.read)
+    assert data["total"] == 1
+
+    data = await _get_ok("/api/v1/targets?catalog=caldwell", v1env.read)
+    assert [t["name"] for t in data["items"]] == ["NGC 7000"]
+    data = await _get_ok("/api/v1/targets?catalog=arp", v1env.read)
+    assert data["total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_targets_reject_unknown_object_type_and_catalog(v1env):
+    """A category with no SIMBAD code makes the listing service emit an empty
+    SQL group; v1 answers 400 before it gets that far."""
+    for query in ("object_type=Planet", "object_type=Galaxy,Nonsense", "object_type=Unresolved",
+                  "catalog=messier", "catalog=Caldwell%27%20OR%201=1"):
+        resp = await _call("GET", f"/api/v1/targets?{query}", v1env.read)
+        assert resp.status_code == 400, f"{query} -> {resp.status_code}: {resp.text}"
+        assert "Allowed" in resp.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_targets_reject_impossible_dates(v1env):
+    resp = await _call("GET", "/api/v1/targets?date_from=2024-02-31", v1env.read)
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == "date_from must be YYYY-MM-DD"
+    resp = await _call("GET", "/api/v1/targets?date_to=2024-13-01", v1env.read)
+    assert resp.status_code == 400, resp.text
+    resp = await _call("GET", "/api/v1/targets?date_from=May", v1env.read)
+    assert resp.status_code == 422, resp.text
+
+
+@pytest.mark.asyncio
+async def test_targets_header_and_custom_filters_are_not_reachable(v1env):
+    """The internal listing can filter on any raw FITS header and on custom
+    column values. Neither is ever returned by v1, so a filter on them would
+    be a way to read them out by asking yes/no questions. Sending the
+    internal parameter names must change nothing.
+
+    No seeded frame has an OBSERVER header, so if fits_key were honoured the
+    first request would come back empty; SITELAT is on every frame, so a
+    'neq' on it would too."""
+    plain = await _get_ok("/api/v1/targets", v1env.read)
+    assert plain["total"] == 2
+
+    for query in (
+        "fits_key=OBSERVER&fits_op=eq&fits_val=x",
+        f"fits_key=SITELAT&fits_op=neq&fits_val={SITE_LAT}",
+        "custom_filters=%5B%7B%22slug%22%3A%22rating%22%2C%22value%22%3A%225%22%7D%5D",
+        "search=NGC",
+        f"target_id={v1env.target_b}",
+        "include_custom=true",
+        "resolved_only=false",
+        "adu_mean_min=99999&humidity_min=101",
+    ):
+        got = await _get_ok(f"/api/v1/targets?{query}", v1env.read)
+        assert got == plain, f"{query} changed the listing"
+
+    spec = (await _call("GET", "/api/v1/openapi.json")).json()
+    offered = {p["name"] for p in spec["paths"]["/targets"]["get"]["parameters"]}
+    assert not offered & {"fits_key", "fits_op", "fits_val", "custom_filters",
+                          "include_custom", "search", "target_id", "resolved_only"}
+
+
 @pytest.mark.asyncio
 async def test_search_excludes_pseudo_object_ids(v1env):
     for q in ("IC", "IC%201318", "M%2042"):
@@ -509,6 +796,178 @@ async def test_mosaic_detail(v1env):
 
 
 # ---------------------------------------------------------------------------
+# Guiding rollup in session detail
+# ---------------------------------------------------------------------------
+
+GUIDE_LOG_PATH = "/phd2/test_api_v1_guide_log.txt"
+
+
+@asynccontextmanager
+async def _guide_log(Session, night, telescope):
+    """One PHD2 session on `night` mapped to `telescope`, removed afterwards.
+
+    Cleaned up here rather than in the fixture's DELETE list: the guide-log
+    tables belong to other test files, and this row is the only one this file
+    ever writes to them. Deleting the log cascades to its session.
+    """
+    from app.models.phd2 import Phd2Log, Phd2Session
+
+    drop = text("DELETE FROM phd2_logs WHERE file_path = :p")
+    async with Session() as s:
+        await s.execute(drop, {"p": GUIDE_LOG_PATH})
+        log = Phd2Log(id=uuid.uuid4(), file_path=GUIDE_LOG_PATH)
+        s.add(log)
+        await s.flush()
+        start = datetime(night.year, night.month, night.day, 21, 0, tzinfo=timezone.utc)
+        s.add(Phd2Session(
+            log_id=log.id, started_at_local=start.replace(tzinfo=None),
+            started_at_utc=start, session_date=night, duration_s=3600.0,
+            equipment_profile="rig-a-oag", telescope=telescope, frame_count=1200,
+            rms_ra_arcsec=0.5, rms_dec_arcsec=0.4, rms_total_arcsec=0.64,
+            drop_count=3, max_drop_run=2, unguided_seconds=6.0,
+            dither_count=4, settle_failed_count=1, settle_median_s=5.5,
+            last_cal_issue="Orthogonality",
+        ))
+        await s.commit()
+    try:
+        yield
+    finally:
+        async with Session() as s:
+            await s.execute(drop, {"p": GUIDE_LOG_PATH})
+            await s.commit()
+
+
+@pytest.mark.asyncio
+async def test_session_detail_carries_the_nights_guiding(v1env):
+    path = f"/api/v1/targets/{v1env.target}/sessions/{D1}"
+    assert (await _get_ok(path, v1env.read))["guiding"] is None
+
+    async with _guide_log(v1env.Session, D1, "Esprit 100"):
+        guiding = (await _get_ok(path, v1env.read))["guiding"]
+        # The other night of the same target has no guide log.
+        other = await _get_ok(f"/api/v1/targets/{v1env.target}/sessions/{D2}", v1env.read)
+
+    assert guiding == {
+        "session_count": 1, "gated_session_count": 0, "frame_count": 1200,
+        "rms_total_arcsec": pytest.approx(0.64), "rms_ra_arcsec": pytest.approx(0.5),
+        "rms_dec_arcsec": pytest.approx(0.4), "drop_count": 3, "max_drop_run": 2,
+        "unguided_seconds": 6.0, "dither_count": 4, "settle_failed_count": 1,
+        "settle_median_s": 5.5, "cal_issues": ["Orthogonality"],
+    }
+    # The PHD2 profile name is configuration, not a measurement of the night.
+    assert "rig-a-oag" not in str(guiding)
+    assert other["guiding"] is None
+
+
+# ---------------------------------------------------------------------------
+# Equipment and rigs
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_equipment_lists_canonical_names_with_usage(v1env):
+    data = await _get_ok("/api/v1/equipment", v1env.read)
+    # Six LIGHT frames: 4 x 300 s Ha on M 42, 120 s OIII on NGC 7000 and the
+    # unresolved 60 s Ha frame, over two nights.
+    assert data["cameras"] == [
+        {"name": "ASI2600MM", "frame_count": 6, "integration_seconds": 1380.0, "nights": 2},
+    ]
+    assert data["telescopes"] == [
+        {"name": "Esprit 100", "frame_count": 6, "integration_seconds": 1380.0, "nights": 2},
+    ]
+    assert data["filters"] == [
+        {"name": "Ha", "frame_count": 5, "integration_seconds": 1260.0},
+        {"name": "OIII", "frame_count": 1, "integration_seconds": 120.0},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rigs_report_one_row_per_pair_with_true_medians(v1env):
+    rigs = await _get_ok("/api/v1/rigs", v1env.read)
+    assert len(rigs) == 1
+    rig = rigs[0]
+    assert (rig["telescope"], rig["camera"]) == ("Esprit 100", "ASI2600MM")
+    assert rig["frames"] == 6
+    assert rig["integration_seconds"] == pytest.approx(1380.0)
+    assert rig["nights"] == 2
+    assert (rig["first_night"], rig["last_night"]) == ("2024-05-10", "2024-05-11")
+    # The unresolved frame belongs to no target.
+    assert rig["targets"] == 2
+    # Medians over the four frames that carry a value: 2.0 2.1 2.2 3.0 and
+    # 1.8 1.9 2.0 2.6. The two frames without one are not zeros.
+    assert rig["median_hfr"] == pytest.approx(2.15)
+    assert rig["median_fwhm_arcsec"] == pytest.approx(1.95)
+    assert rig["fwhm_frame_count"] == 4
+    assert rig["median_eccentricity"] == pytest.approx(0.4)
+    assert rig["median_guiding_rms_arcsec"] is None
+    assert rig["filters"] is None
+
+
+@pytest.mark.asyncio
+async def test_rigs_include_filters_adds_a_breakdown(v1env):
+    rig = (await _get_ok("/api/v1/rigs?include_filters=true", v1env.read))[0]
+    assert rig["frames"] == 6
+    assert rig["filters"] == [
+        {"filter": "Ha", "frames": 5, "integration_seconds": 1260.0,
+         "median_hfr": pytest.approx(2.15), "median_fwhm_arcsec": pytest.approx(1.95),
+         "median_eccentricity": pytest.approx(0.4)},
+        {"filter": "OIII", "frames": 1, "integration_seconds": 120.0,
+         "median_hfr": None, "median_fwhm_arcsec": None, "median_eccentricity": None},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_rigs_group_raw_spellings_under_the_canonical_name(v1env):
+    async with v1env.Session() as s:
+        row = await s.get(UserSettings, SETTINGS_ROW_ID)
+        row.equipment = {
+            "cameras": {"ASI2600MM": {"aliases": ["ZWO ASI2600MM Pro"]}},
+            "telescopes": {},
+        }
+        row.filters = {"Ha": {"aliases": ["H-alpha"]}}
+        s.add(_img(
+            resolved_target_id=TID_A, session_date=D2,
+            capture_date=datetime(2024, 5, 11, 23, 30, tzinfo=timezone.utc),
+            exposure_time=300.0, filter_used="H-alpha",
+            camera="ZWO ASI2600MM Pro", telescope="Esprit 100",
+        ))
+        # No camera: belongs to no rig, so it is counted nowhere here.
+        s.add(_img(
+            resolved_target_id=TID_A, session_date=D2,
+            capture_date=datetime(2024, 5, 11, 23, 40, tzinfo=timezone.utc),
+            exposure_time=300.0, filter_used="Ha", camera=None, telescope="Esprit 100",
+        ))
+        await s.commit()
+    invalidate_alias_cache()
+
+    rigs = await _get_ok("/api/v1/rigs?include_filters=true", v1env.read)
+    assert [(r["telescope"], r["camera"], r["frames"]) for r in rigs] == [
+        ("Esprit 100", "ASI2600MM", 7),
+    ]
+    assert [(f["filter"], f["frames"]) for f in rigs[0]["filters"]] == [("Ha", 6), ("OIII", 1)]
+
+    # The raw spelling and the canonical name select the same whole rig.
+    for name in ("ZWO%20ASI2600MM%20Pro", "ASI2600MM"):
+        picked = await _get_ok(f"/api/v1/rigs?camera={name}", v1env.read)
+        assert [(r["camera"], r["frames"]) for r in picked] == [("ASI2600MM", 7)], name
+
+    equipment = await _get_ok("/api/v1/equipment", v1env.read)
+    assert [(c["name"], c["frame_count"]) for c in equipment["cameras"]] == [("ASI2600MM", 7)]
+    assert [(t["name"], t["frame_count"]) for t in equipment["telescopes"]] == [("Esprit 100", 7)]
+    assert [(f["name"], f["frame_count"]) for f in equipment["filters"]] == [("Ha", 6), ("OIII", 1)]
+
+
+@pytest.mark.asyncio
+async def test_rigs_unknown_name_gives_an_empty_list(v1env):
+    assert await _get_ok("/api/v1/rigs?telescope=No%20Such%20Scope", v1env.read) == []
+    assert await _get_ok("/api/v1/rigs?camera=No%20Such%20Camera", v1env.read) == []
+    # Both filters must hold: a real telescope does not rescue an unknown camera.
+    assert await _get_ok(
+        "/api/v1/rigs?telescope=Esprit%20100&camera=No%20Such%20Camera", v1env.read
+    ) == []
+    assert len(await _get_ok("/api/v1/rigs?telescope=Esprit%20100", v1env.read)) == 1
+
+
+# ---------------------------------------------------------------------------
 # Actions
 # ---------------------------------------------------------------------------
 
@@ -520,6 +979,84 @@ async def test_write_key_updates_notes(v1env):
 
     detail = await _get_ok(f"/api/v1/targets/{v1env.target}", v1env.read)
     assert detail["notes"] == "seen from the driveway"
+
+
+@pytest.mark.asyncio
+async def test_read_key_forbidden_on_notes_append(v1env):
+    for path in (
+        f"/api/v1/targets/{v1env.target}/notes/append",
+        f"/api/v1/targets/{v1env.target}/sessions/{D1}/notes/append",
+    ):
+        resp = await _call("POST", path, v1env.read, json={"text": "nope"})
+        assert resp.status_code == 403, f"{path}: {resp.text}"
+
+    detail = await _get_ok(f"/api/v1/targets/{v1env.target}", v1env.read)
+    assert detail["notes"] == "original notes"
+
+
+@pytest.mark.asyncio
+async def test_write_key_appends_to_target_notes(v1env):
+    import re
+
+    resp = await _call("POST", f"/api/v1/targets/{v1env.target}/notes/append",
+                       v1env.write, json={"text": " seen from the driveway "})
+    assert resp.status_code == 200, resp.text
+
+    notes = (await _get_ok(f"/api/v1/targets/{v1env.target}", v1env.read))["notes"]
+    # The old text is kept; the entry follows a blank line, stamped with the
+    # day and the name of the key that wrote it.
+    assert re.fullmatch(
+        r'original notes\n\n\[\d{4}-\d{2}-\d{2} via API key "write"\] seen from the driveway',
+        notes,
+    ), notes
+    # The response carries the new length, never the notes.
+    assert resp.json() == {"status": "ok", "notes_length": len(notes)}
+
+
+@pytest.mark.asyncio
+async def test_write_key_appends_to_session_notes(v1env):
+    import re
+
+    path = f"/api/v1/targets/{v1env.target}/sessions/{D1}/notes/append"
+    stamp = r'\[\d{4}-\d{2}-\d{2} via API key "write"\] '
+
+    # No notes row exists for the night yet: the first append creates it.
+    resp = await _call("POST", path, v1env.write, json={"text": "thin cloud"})
+    assert resp.status_code == 200, resp.text
+    resp = await _call("POST", path, v1env.write, json={"text": "cleared by 2am"})
+    assert resp.status_code == 200, resp.text
+
+    notes = (await _get_ok(
+        f"/api/v1/targets/{v1env.target}/sessions/{D1}", v1env.read
+    ))["notes"]
+    assert re.fullmatch(stamp + "thin cloud\n\n" + stamp + "cleared by 2am", notes), notes
+    assert resp.json() == {"status": "ok", "notes_length": len(notes)}
+
+
+@pytest.mark.asyncio
+async def test_notes_append_rejections(v1env):
+    target = f"/api/v1/targets/{v1env.target}"
+
+    # Blank, whitespace-only and over-length text never reach the database.
+    for bad in ("", "  \n ", "x" * 2001):
+        resp = await _call("POST", f"{target}/notes/append", v1env.write, json={"text": bad})
+        assert resp.status_code == 422, resp.text
+
+    # A night the target was not imaged on, a date that is not one, and a
+    # target that does not exist.
+    resp = await _call("POST", f"{target}/sessions/2024-05-12/notes/append",
+                       v1env.write, json={"text": "wrong night"})
+    assert resp.status_code == 404, resp.text
+    resp = await _call("POST", f"{target}/sessions/last-night/notes/append",
+                       v1env.write, json={"text": "x"})
+    assert resp.status_code == 400, resp.text
+    resp = await _call("POST", f"/api/v1/targets/{uuid.uuid4()}/notes/append",
+                       v1env.write, json={"text": "x"})
+    assert resp.status_code == 404, resp.text
+
+    async with v1env.Session() as s:
+        assert (await s.get(Target, TID_A)).notes == "original notes"
+        assert await s.scalar(text("SELECT count(*) FROM session_notes")) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -599,6 +1136,83 @@ async def test_scan_running_returns_queued(v1env):
     assert resp.json()["status"] == "queued"
 
 
+def _status_redis(state, summary):
+    """A fake Redis for GET /scan/status: the state hash plus the summary key."""
+    redis = _fake_redis(state)
+    redis.get = AsyncMock(
+        side_effect=lambda key: summary if key == "galactilog:scan_summary" else None
+    )
+    return redis
+
+
+async def _scan_status(v1env, redis):
+    # The route module holds its own reference to async_redis, so that is the
+    # name to patch; app.config.async_redis is what request_scan looks up.
+    with patch("app.api.v1.routes.async_redis", _redis_cm(redis)):
+        return await _get_ok("/api/v1/scan/status", v1env.read)
+
+
+@pytest.mark.asyncio
+async def test_scan_status_reports_the_scan_counters(v1env):
+    import json
+
+    state = {
+        "state": "complete", "total": "10", "completed": "9", "failed": "1",
+        "cancelled": "0", "discovered": "40", "new_files": "8", "changed_files": "2",
+        "removed": "3", "skipped_calibration": "4", "csv_enriched": "5",
+        "phd2_state": "running", "phd2_found": "7", "phd2_checked": "6",
+        "phd2_ingested": "5", "phd2_failed": "1",
+        "started_at": "1715380000", "completed_at": "1715380600",
+    }
+    summary = json.dumps({
+        "completed_at": "2024-05-11T03:00:00Z", "files_ingested": 9,
+        "targets_created": 0, "targets_updated": 2, "duplicates_found": 1,
+        "unresolved_names": 0, "errors": 1,
+        # Not a field the summary has today; stands for one added later.
+        "failed_files": ["/data/lights/broken.fits"],
+    })
+    data = await _scan_status(v1env, _status_redis(state, summary))
+
+    assert data["state"] == "complete" and data["running"] is False
+    for field, value in (
+        ("total", 10), ("completed", 9), ("failed", 1), ("cancelled", 0),
+        ("discovered", 40), ("new_files", 8), ("changed_files", 2), ("removed", 3),
+        ("skipped_calibration", 4), ("csv_enriched", 5), ("phd2_state", "running"),
+        ("phd2_found", 7), ("phd2_checked", 6), ("phd2_ingested", 5), ("phd2_failed", 1),
+    ):
+        assert data[field] == value, field
+    # Only the fields the public model names come through.
+    assert data["last_scan"] == {
+        "completed_at": "2024-05-11T03:00:00Z", "files_ingested": 9,
+        "targets_updated": 2, "duplicates_found": 1, "unresolved_names": 0, "errors": 1,
+    }
+    assert "broken.fits" not in json.dumps(data)
+
+
+@pytest.mark.asyncio
+async def test_scan_status_last_scan_outlives_the_live_state(v1env):
+    """The state hash expires a day after a scan; the summary does not."""
+    summary = '{"completed_at": "2024-05-11T03:00:00Z", "files_ingested": 9, "errors": 0}'
+    data = await _scan_status(v1env, _status_redis({}, summary))
+    assert data["state"] == "idle" and data["completed_at"] is None
+    assert data["last_scan"]["files_ingested"] == 9
+    assert data["last_scan"]["errors"] == 0
+    # A summary written without a field reads as null there, not as an error.
+    assert data["last_scan"]["targets_updated"] is None
+
+
+@pytest.mark.asyncio
+async def test_scan_status_without_a_readable_summary_has_no_last_scan(v1env):
+    for summary in (None, "", "{not json", "1715380600.5", '["a"]', '{"errors": "many"}'):
+        data = await _scan_status(v1env, _status_redis({}, summary))
+        assert data["state"] == "idle", summary
+        assert data["last_scan"] is None, summary
+
+    redis = _fake_redis({})
+    redis.get = AsyncMock(side_effect=RuntimeError("redis went away"))
+    assert (await _scan_status(v1env, redis))["last_scan"] is None
+
+
 @pytest.mark.asyncio
 async def test_scan_read_key_forbidden(v1env):
     resp = await _call("POST", "/api/v1/scan", v1env.read)
@@ -651,10 +1265,12 @@ async def test_repeat_requests_collapse_to_one_flag():
 # ---------------------------------------------------------------------------
 
 V1_PATHS = {
+    "/equipment",
     "/guiding",
     "/mosaics",
     "/mosaics/{mosaic_id}",
     "/nights",
+    "/rigs",
     "/scan",
     "/scan/status",
     "/search",
@@ -664,18 +1280,20 @@ V1_PATHS = {
     "/targets/{target_id}/export",
     "/targets/{target_id}/frames",
     "/targets/{target_id}/notes",
+    "/targets/{target_id}/notes/append",
     "/targets/{target_id}/point/nina",
     "/targets/{target_id}/point/stellarium",
     "/targets/{target_id}/sessions",
     "/targets/{target_id}/sessions/{date}",
     "/targets/{target_id}/sessions/{date}/notes",
+    "/targets/{target_id}/sessions/{date}/notes/append",
     "/targets/{target_id}/thumbnail",
 }
 
 
 @pytest.mark.asyncio
 async def test_v1_openapi_lists_only_v1_routes():
-    """The spec is the public contract: 19 projected routes and nothing from
+    """The spec is the public contract: the paths in V1_PATHS and nothing from
     the internal API. A leak here is a leak of the admin surface's shape."""
     resp = await _call("GET", "/api/v1/openapi.json")
     assert resp.status_code == 200, resp.text
@@ -757,9 +1375,9 @@ async def test_mount_does_not_double_apply_the_key_dependency(v1env):
     real = deps.verify_api_key
     calls = []
 
-    async def counting(session, raw):
+    async def counting(session, raw, *scope):
         calls.append(raw)
-        return await real(session, raw)
+        return await real(session, raw, *scope)
 
     with patch.object(deps, "verify_api_key", counting):
         assert (await _call("GET", "/api/v1/targets", v1env.write)).status_code == 200

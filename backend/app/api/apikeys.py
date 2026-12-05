@@ -1,4 +1,7 @@
-"""Admin management of public-API keys.
+"""Admin management of public-API and MCP keys.
+
+Both kinds live in one table, told apart by ``scope``; the list endpoint
+filters on it so each settings tab shows only its own keys.
 
 Cookie auth, admin only: every endpoint declares `Depends(require_admin)`
 itself, following the project's per-endpoint auth convention (there is no
@@ -8,8 +11,9 @@ The raw key leaves the server exactly once, in the POST response. Everything
 else exposes only the prefix.
 """
 import uuid
+from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -28,10 +32,14 @@ router = APIRouter(prefix="/apikeys", tags=["apikeys"])
 
 @router.get("", response_model=list[ApiKeyResponse])
 async def list_api_keys(
+    scope: Literal["api", "mcp"] | None = Query(None, description="Only keys for this surface"),
     session: AsyncSession = Depends(get_session),
     admin: User = Depends(require_admin),
 ):
-    result = await session.execute(select(ApiKey).order_by(ApiKey.created_at))
+    query = select(ApiKey).order_by(ApiKey.created_at)
+    if scope is not None:
+        query = query.where(ApiKey.scope == scope)
+    result = await session.execute(query)
     return [ApiKeyResponse.model_validate(k) for k in result.scalars().all()]
 
 
@@ -42,24 +50,25 @@ async def create_key(
     session: AsyncSession = Depends(get_session),
     admin: User = Depends(require_admin),
 ):
-    key, raw = await create_api_key(session, body.name, body.can_write)
+    key, raw = await create_api_key(session, body.name, body.can_write, body.scope)
 
     audit_log(
         "api_key_create", user_id=admin.id, username=admin.username,
         source_ip=client_ip_from_request(request), success=True,
-        detail=f"Created API key {key.prefix} ({body.name})",
+        detail=f"Created {key.scope} key {key.prefix} ({body.name})",
     )
     await emit(
         session, category="user_action", severity="info",
         event_type="api_key_created",
         message=f"API key '{key.name}' created", actor=admin.username,
-        details={"prefix": key.prefix, "can_write": key.can_write},
+        details={"prefix": key.prefix, "can_write": key.can_write, "scope": key.scope},
     )
     return ApiKeyCreateResponse(
         key=raw,
         id=key.id,
         name=key.name,
         prefix=key.prefix,
+        scope=key.scope,
         can_write=key.can_write,
         created_at=key.created_at,
     )

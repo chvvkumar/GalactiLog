@@ -9,11 +9,15 @@
 // four calls onto apiClient once the schema is regenerated.
 import { toApiError } from "./unwrap";
 
+/** Which surface a key authenticates: /api/v1 ("api") or /api/mcp ("mcp"). */
+export type ApiKeyScope = "api" | "mcp";
+
 export interface ApiKey {
   id: string;
   name: string;
   /** Non-secret leading fragment, e.g. "glg_a1b2c3". */
   prefix: string;
+  scope: ApiKeyScope;
   can_write: boolean;
   created_at: string;
   last_used_at: string | null;
@@ -26,6 +30,7 @@ export interface CreatedApiKey {
   id: string;
   name: string;
   prefix: string;
+  scope: ApiKeyScope;
   can_write: boolean;
   created_at: string;
 }
@@ -43,12 +48,13 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const apiKeysApi = {
-  list: (): Promise<ApiKey[]> => request<ApiKey[]>("/api/apikeys"),
+  list: (scope: ApiKeyScope = "api"): Promise<ApiKey[]> =>
+    request<ApiKey[]>(`/api/apikeys?scope=${scope}`),
 
-  create: (name: string, canWrite: boolean): Promise<CreatedApiKey> =>
+  create: (name: string, canWrite: boolean, scope: ApiKeyScope = "api"): Promise<CreatedApiKey> =>
     request<CreatedApiKey>("/api/apikeys", {
       method: "POST",
-      body: JSON.stringify({ name, can_write: canWrite }),
+      body: JSON.stringify({ name, can_write: canWrite, scope }),
     }),
 
   /** Revokes the key. The row stays listed with `revoked_at` set. */
@@ -58,4 +64,19 @@ export const apiKeysApi = {
   /** Permanently deletes a revoked key's row. 409 if the key is not revoked. */
   deletePermanent: (id: string): Promise<void> =>
     request<void>(`/api/apikeys/${encodeURIComponent(id)}/permanent`, { method: "DELETE" }),
+};
+
+/** Whether the MCP endpoint at /api/mcp answers at all. */
+export interface McpSettings {
+  enabled: boolean;
+}
+
+export const mcpSettingsApi = {
+  get: (): Promise<McpSettings> => request<McpSettings>("/api/settings/mcp"),
+
+  set: (enabled: boolean): Promise<McpSettings> =>
+    request<McpSettings>("/api/settings/mcp", {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
+    }),
 };

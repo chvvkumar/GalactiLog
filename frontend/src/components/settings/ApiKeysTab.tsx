@@ -1,5 +1,5 @@
 import { Component, Show, createSignal, onMount } from "solid-js";
-import { apiKeysApi, type ApiKey, type CreatedApiKey } from "../../api/apiKeys";
+import { apiKeysApi, type ApiKey, type ApiKeyScope, type CreatedApiKey } from "../../api/apiKeys";
 import { ApiError } from "../../api/unwrap";
 import { showToast } from "../Toast";
 import { formatDate, relativeTime } from "../../utils/dateTime";
@@ -15,7 +15,29 @@ const CopyIcon: Component = () => (
   </svg>
 );
 
-export const ApiKeysTab: Component = () => {
+// The same list serves both kinds of key. Only the wording differs: what the
+// key is for, and what "Allow actions" lets its holder do (an MCP key never
+// points a telescope, so it must not say it can).
+const COPY = {
+  api: {
+    title: "API Keys",
+    noun: "API key",
+    placeholder: "Observatory dashboard",
+    actions: "(scans, pointing, notes)",
+    empty: "No API keys yet",
+  },
+  mcp: {
+    title: "MCP Keys",
+    noun: "MCP key",
+    placeholder: "Claude on my laptop",
+    actions: "(start scans, edit notes)",
+    empty: "No MCP keys yet",
+  },
+} as const;
+
+export const ApiKeysTab: Component<{ scope?: ApiKeyScope }> = (props) => {
+  const scope = () => props.scope ?? "api";
+  const copy = () => COPY[scope()];
   const settingsCtx = useSettingsContext();
   const [keys, setKeys] = createSignal<ApiKey[]>([]);
   const [loading, setLoading] = createSignal(true);
@@ -31,10 +53,10 @@ export const ApiKeysTab: Component = () => {
 
   const refresh = async () => {
     try {
-      setKeys(await apiKeysApi.list());
+      setKeys(await apiKeysApi.list(scope()));
       setError(null);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : "Failed to load API keys");
+      setError(err instanceof ApiError ? err.message : `Failed to load ${copy().noun}s`);
     } finally {
       setLoading(false);
     }
@@ -46,13 +68,13 @@ export const ApiKeysTab: Component = () => {
     e.preventDefault();
     setCreating(true);
     try {
-      const key = await apiKeysApi.create(newName().trim(), newCanWrite());
+      const key = await apiKeysApi.create(newName().trim(), newCanWrite(), scope());
       setCreated(key);
       setNewName("");
       setNewCanWrite(false);
       await refresh();
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : "Failed to create API key", "error");
+      showToast(err instanceof ApiError ? err.message : `Failed to create ${copy().noun}`, "error");
     } finally {
       setCreating(false);
     }
@@ -65,7 +87,7 @@ export const ApiKeysTab: Component = () => {
       showToast(`Key "${k.name}" revoked`);
       await refresh();
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : "Failed to revoke API key", "error");
+      showToast(err instanceof ApiError ? err.message : `Failed to revoke ${copy().noun}`, "error");
     }
   };
 
@@ -76,7 +98,7 @@ export const ApiKeysTab: Component = () => {
       showToast(`Key "${k.name}" deleted`);
       await refresh();
     } catch (err) {
-      showToast(err instanceof ApiError ? err.message : "Failed to delete API key", "error");
+      showToast(err instanceof ApiError ? err.message : `Failed to delete ${copy().noun}`, "error");
     }
   };
 
@@ -85,7 +107,7 @@ export const ApiKeysTab: Component = () => {
     if (!k) return;
     try {
       await navigator.clipboard.writeText(k.key);
-      showToast("API key copied to clipboard");
+      showToast(`${copy().noun} copied to clipboard`);
     } catch {
       showToast("Could not copy to clipboard", "error");
     }
@@ -190,13 +212,23 @@ export const ApiKeysTab: Component = () => {
   return (
     <div class="space-y-4">
       <div class="flex items-center gap-2">
-        <h2 class="text-base font-medium text-theme-text-primary">API Keys</h2>
+        <h2 class="text-base font-medium text-theme-text-primary">{copy().title}</h2>
+        <Show when={scope() === "mcp"}>
+          <HelpPopover title="MCP Keys">
+            <p>An MCP key lets one AI client connect to this library through the MCP endpoint. Create one per client, so each can be revoked on its own. It is sent as a bearer token: <code>Authorization: Bearer glg_mcp_...</code></p>
+            <p>A read key can look up targets, sessions, frames, and statistics. A "Read + act" key can additionally start library scans and add to or replace notes on targets and sessions. No MCP key can point a telescope.</p>
+            <p>MCP keys are separate from API keys: an MCP key is refused by /api/v1, and an API key is refused by the MCP endpoint.</p>
+            <p>The full key is shown once, at creation. If it is lost, revoke it and create another. Revoking takes effect immediately.</p>
+          </HelpPopover>
+        </Show>
+        <Show when={scope() === "api"}>
         <HelpPopover title="API Keys">
           <p>API keys authenticate programs against the public API at /api/v1, separately from browser logins. Send one as a bearer token: <code>Authorization: Bearer glg_...</code></p>
           <p>A read key can list targets, sessions, frames, and statistics. A "Read + act" key can additionally trigger scans, send coordinates to NINA or Stellarium, and write notes.</p>
           <p>The full key is shown once, at creation. Store it where the calling program can read it; if it is lost, revoke the key and create another.</p>
           <p>Revoking takes effect immediately. Revoked keys stay listed so you can see what existed and when it was last used, and can be deleted permanently once revoked.</p>
         </HelpPopover>
+        </Show>
       </div>
 
       <Show when={created()}>
@@ -235,15 +267,15 @@ export const ApiKeysTab: Component = () => {
         class="bg-theme-elevated border border-theme-border rounded-[var(--radius-md)] p-4 flex flex-wrap items-end gap-4"
       >
         <div class="flex-1 min-w-48 max-w-xs">
-          <label for="apikey-name" class="block text-xs text-theme-text-secondary mb-1">
+          <label for={`${scope()}-key-name`} class="block text-xs text-theme-text-secondary mb-1">
             Name
           </label>
           <input
-            id="apikey-name"
+            id={`${scope()}-key-name`}
             type="text"
             value={newName()}
             onInput={(e) => setNewName(e.currentTarget.value)}
-            placeholder="Observatory dashboard"
+            placeholder={copy().placeholder}
             class="w-full bg-theme-base border border-theme-border rounded-[var(--radius-sm)] px-2 py-1.5 text-sm text-theme-text-primary placeholder:text-theme-text-secondary/50 focus:outline-none focus:border-theme-accent"
             required
           />
@@ -256,7 +288,7 @@ export const ApiKeysTab: Component = () => {
             class="accent-[var(--color-accent)]"
           />
           Allow actions
-          <span class="text-xs text-theme-text-secondary">(scans, pointing, notes)</span>
+          <span class="text-xs text-theme-text-secondary">{copy().actions}</span>
         </label>
         <Button type="submit" size="sm" class="mb-0.5" disabled={creating() || !newName().trim()}>
           {creating() ? "Creating..." : "Create Key"}
@@ -311,7 +343,7 @@ export const ApiKeysTab: Component = () => {
           rowKey={(k) => k.id}
           loading={loading()}
           error={error()}
-          emptyMessage="No API keys yet"
+          emptyMessage={copy().empty}
         />
       </div>
     </div>
