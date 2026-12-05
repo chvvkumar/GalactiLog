@@ -221,11 +221,39 @@ class SearchHit(BaseModel):
     score: float = 1.0
 
 
+class NightRigTarget(BaseModel):
+    id: str
+    name: str
+    frames: int
+    integration_seconds: float
+
+
+class NightRig(BaseModel):
+    """What one telescope + camera pair got on one night, by canonical name.
+
+    telescope / camera are null for frames that do not name one, so a
+    night's rigs always add up to the night's own frames and seconds. Frames
+    with no resolved target count toward the rig's totals but are not listed
+    under ``targets``; ``unresolved_frames`` / ``unresolved_integration_seconds``
+    say how much of the total they are.
+    """
+
+    telescope: str | None = None
+    camera: str | None = None
+    frames: int
+    integration_seconds: float
+    targets: list[NightRigTarget] = []
+    unresolved_frames: int = 0
+    unresolved_integration_seconds: float = 0
+
+
 class Night(BaseModel):
     date: str
     integration_seconds: float
     targets: int
     frames: int
+    # None unless asked for with include_rigs.
+    rigs: list[NightRig] | None = None
 
 
 # --- Stats -----------------------------------------------------------------

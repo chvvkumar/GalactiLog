@@ -1133,6 +1133,49 @@ async def test_rig_stats(env):
 
 
 @pytest.mark.asyncio
+async def test_list_nights_by_date_with_rigs(env):
+    plain = (await _tool_ok(env.read, "list_nights", {"date_from": str(D1), "date_to": str(D1)}))["items"]
+    # Without include_rigs there is no rigs key at all, not a null.
+    assert plain == [{"date": str(D1), "integration_seconds": 600.0, "targets": 1, "frames": 2}]
+
+    async with env.Session() as s:
+        s.add(Image(
+            id=uuid.uuid4(), file_path=f"/data/{uuid.uuid4()}.fits",
+            file_name="x.fits", image_type="LIGHT", raw_headers={},
+            resolved_target_id=TID, session_date=D1,
+            capture_date=datetime(2024, 5, 10, 22, 0, tzinfo=timezone.utc),
+            exposure_time=120.0, filter_used="L", camera="ASI533MC", telescope="RedCat 51",
+        ))
+        await s.commit()
+
+    nights = (await _tool_ok(env.read, "list_nights", {
+        "date_from": str(D1), "date_to": str(D1), "include_rigs": True,
+    }))["items"]
+    assert nights == [{
+        "date": str(D1), "integration_seconds": 720.0, "targets": 1, "frames": 3,
+        "rigs": [
+            {"telescope": "Esprit 100", "camera": "ASI2600", "frames": 2,
+             "integration_seconds": 600.0,
+             "targets": [{"id": env.target, "name": "M 42", "frames": 2, "integration_seconds": 600.0}],
+             "unresolved_frames": 0, "unresolved_integration_seconds": 0},
+            {"telescope": "RedCat 51", "camera": "ASI533MC", "frames": 1,
+             "integration_seconds": 120.0,
+             "targets": [{"id": env.target, "name": "M 42", "frames": 1, "integration_seconds": 120.0}],
+             "unresolved_frames": 0, "unresolved_integration_seconds": 0},
+        ],
+    }]
+    rigs = nights[0]["rigs"]
+    assert sum(g["frames"] for g in rigs) == nights[0]["frames"]
+    assert sum(g["integration_seconds"] for g in rigs) == nights[0]["integration_seconds"]
+
+    redcat = (await _tool_ok(env.read, "list_nights", {"year": 2024, "telescope": "RedCat 51"}))["items"]
+    assert [(n["date"], n["frames"]) for n in redcat] == [(str(D1), 1)]
+
+    result = await _tool(env.read, "list_nights", {"date_from": "10 May 2024"})
+    assert result["isError"] is True
+
+
+@pytest.mark.asyncio
 async def test_rig_stats_descriptions_carry_the_unit_caveats():
     """A model comparing two rigs reads only the description, so the two
     things that make the comparison wrong have to be in it."""

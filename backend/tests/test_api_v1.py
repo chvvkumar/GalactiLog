@@ -414,6 +414,7 @@ async def test_no_internal_keys_leak_anywhere(v1env):
         f"/api/v1/targets/{v1env.target}/integration?max_hfr=2.5",
         "/api/v1/search?q=M%2042",
         "/api/v1/nights?year=2024",
+        "/api/v1/nights?year=2024&include_rigs=true",
         "/api/v1/stats",
         "/api/v1/guiding",
         "/api/v1/equipment",
@@ -853,6 +854,119 @@ async def test_nights_returns_calendar_entries(v1env):
     night = next(r for r in rows if r["date"] == "2024-05-10")
     assert night["frames"] == 4  # 3 on M 42 + 1 on NGC 7000
     assert night["integration_seconds"] == pytest.approx(1020.0)
+
+
+async def _add_second_rig(Session):
+    """On D1, two 180 s frames of NGC 7000 from a second rig and a 60 s frame
+    of M 42 that names a telescope but no camera."""
+    async with Session() as s:
+        for i in range(2):
+            s.add(_img(
+                resolved_target_id=TID_B, session_date=D1,
+                capture_date=datetime(2024, 5, 10, 21, i, tzinfo=timezone.utc),
+                exposure_time=180.0, filter_used="L", camera="ASI533MC",
+                telescope="RedCat 51",
+            ))
+        s.add(_img(
+            resolved_target_id=TID_A, session_date=D1,
+            capture_date=datetime(2024, 5, 10, 22, 0, tzinfo=timezone.utc),
+            exposure_time=60.0, filter_used="L", camera=None, telescope="RedCat 51",
+        ))
+        await s.commit()
+
+
+@pytest.mark.asyncio
+async def test_nights_leave_rigs_out_unless_asked(v1env):
+    rows = await _get_ok("/api/v1/nights?year=2024", v1env.read)
+    assert rows and all(r["rigs"] is None for r in rows), rows
+
+
+@pytest.mark.asyncio
+async def test_nights_include_rigs_splits_each_night_by_rig(v1env):
+    await _add_second_rig(v1env.Session)
+
+    plain = await _get_ok("/api/v1/nights?year=2024", v1env.read)
+    rows = await _get_ok("/api/v1/nights?year=2024&include_rigs=true", v1env.read)
+    # Asking for rigs changes none of the night's own numbers.
+    assert [{k: r[k] for k in ("date", "frames", "integration_seconds", "targets")} for r in rows] == [
+        {k: r[k] for k in ("date", "frames", "integration_seconds", "targets")} for r in plain
+    ]
+
+    d1, d2 = rows
+    assert (d1["date"], d1["frames"], d1["integration_seconds"], d1["targets"]) == (
+        "2024-05-10", 7, 1440.0, 2,
+    )
+    assert d1["rigs"] == [
+        {"telescope": "Esprit 100", "camera": "ASI2600MM", "frames": 4,
+         "integration_seconds": 1020.0,
+         "targets": [
+             {"id": str(TID_A), "name": "M 42", "frames": 3, "integration_seconds": 900.0},
+             {"id": str(TID_B), "name": "NGC 7000", "frames": 1, "integration_seconds": 120.0},
+         ],
+         "unresolved_frames": 0, "unresolved_integration_seconds": 0},
+        {"telescope": "RedCat 51", "camera": "ASI533MC", "frames": 2,
+         "integration_seconds": 360.0,
+         "targets": [
+             {"id": str(TID_B), "name": "NGC 7000", "frames": 2, "integration_seconds": 360.0},
+         ],
+         "unresolved_frames": 0, "unresolved_integration_seconds": 0},
+        # Names no camera: still counted, so the rigs add up to the night.
+        {"telescope": "RedCat 51", "camera": None, "frames": 1,
+         "integration_seconds": 60.0,
+         "targets": [
+             {"id": str(TID_A), "name": "M 42", "frames": 1, "integration_seconds": 60.0},
+         ],
+         "unresolved_frames": 0, "unresolved_integration_seconds": 0},
+    ]
+
+    # The unresolved frame counts toward its rig but is listed under no target.
+    assert d2["rigs"] == [
+        {"telescope": "Esprit 100", "camera": "ASI2600MM", "frames": 2,
+         "integration_seconds": 360.0,
+         "targets": [
+             {"id": str(TID_A), "name": "M 42", "frames": 1, "integration_seconds": 300.0},
+         ],
+         "unresolved_frames": 1, "unresolved_integration_seconds": 60.0},
+    ]
+
+    for night in rows:
+        assert sum(g["frames"] for g in night["rigs"]) == night["frames"]
+        assert sum(g["integration_seconds"] for g in night["rigs"]) == pytest.approx(
+            night["integration_seconds"]
+        )
+        for g in night["rigs"]:
+            assert sum(t["frames"] for t in g["targets"]) + g["unresolved_frames"] == g["frames"]
+
+    # A telescope narrows every number, raw or canonical names as on /rigs.
+    redcat = await _get_ok("/api/v1/nights?year=2024&telescope=RedCat%2051&include_rigs=true", v1env.read)
+    assert [(r["date"], r["frames"], r["integration_seconds"]) for r in redcat] == [
+        ("2024-05-10", 3, 420.0),
+    ]
+    assert [(g["camera"], g["frames"]) for g in redcat[0]["rigs"]] == [("ASI533MC", 2), (None, 1)]
+    assert await _get_ok("/api/v1/nights?year=2024&camera=No%20Such%20Camera", v1env.read) == []
+
+
+@pytest.mark.asyncio
+async def test_nights_date_range(v1env):
+    # The seeded nights are long past the default 365-day window: a date
+    # range replaces that window rather than narrowing it.
+    one = await _get_ok("/api/v1/nights?date_from=2024-05-11&date_to=2024-05-11", v1env.read)
+    assert [(r["date"], r["frames"], r["integration_seconds"]) for r in one] == [
+        ("2024-05-11", 2, 360.0),
+    ]
+    since = await _get_ok("/api/v1/nights?date_from=2024-05-10", v1env.read)
+    assert [r["date"] for r in since] == ["2024-05-10", "2024-05-11"]
+    until = await _get_ok("/api/v1/nights?date_to=2024-05-10", v1env.read)
+    assert [r["date"] for r in until] == ["2024-05-10"]
+    # With a year the two intersect.
+    both = await _get_ok("/api/v1/nights?year=2024&date_to=2024-05-10", v1env.read)
+    assert [r["date"] for r in both] == ["2024-05-10"]
+    assert await _get_ok("/api/v1/nights?year=2023&date_from=2024-05-10", v1env.read) == []
+
+    resp = await _call("GET", "/api/v1/nights?date_from=2024-02-31", v1env.read)
+    assert resp.status_code == 400, resp.text
+    resp = await _call("GET", "/api/v1/nights?date_to=May-10", v1env.read)
+    assert resp.status_code == 422, resp.text
 
 
 @pytest.mark.asyncio

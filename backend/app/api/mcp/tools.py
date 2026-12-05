@@ -286,11 +286,31 @@ async def get_acquisition_export(a: ExportArgs, session: AsyncSession, key: ApiK
 
 
 class ListNightsArgs(_Args):
-    year: int | None = Field(None, ge=1990, le=2200, description="Only this year. Omit for every year.")
+    year: int | None = Field(
+        None, ge=1990, le=2200,
+        description="Only this year. With no year and no dates, the last 365 days.",
+    )
+    date_from: str | None = Field(None, pattern=_DATE, description="Only nights on or after this, YYYY-MM-DD.")
+    date_to: str | None = Field(None, pattern=_DATE, description="Only nights on or before this, YYYY-MM-DD.")
+    telescope: str | None = Field(
+        None, min_length=1, max_length=255,
+        description="Only frames from this telescope, by a name from list_equipment.",
+    )
+    camera: str | None = Field(
+        None, min_length=1, max_length=255,
+        description="Only frames from this camera, by a name from list_equipment.",
+    )
+    include_rigs: bool = Field(
+        False, description="Also say what each telescope + camera pair got each night, per target.",
+    )
 
 
 async def list_nights(a: ListNightsArgs, session: AsyncSession, key: ApiKey) -> dict:
-    nights = await v1.list_nights(year=a.year, session=session)
+    nights = await v1.list_nights(
+        year=a.year, date_from=a.date_from, date_to=a.date_to,
+        telescope=a.telescope, camera=a.camera,
+        include_rigs=a.include_rigs, session=session,
+    )
     return {"items": [_dump(n) for n in nights]}
 
 
@@ -589,7 +609,15 @@ _TOOLS = [
          ExportArgs, get_acquisition_export),
     Tool("list_nights", "List imaging nights",
          "The imaging calendar: every night with integration seconds, targets "
-         "and frames. Optionally one year.",
+         "and frames, oldest first. Without `year` or dates it covers the last "
+         "365 days; `year`, `date_from` and `date_to` (YYYY-MM-DD, inclusive) "
+         "combine, so date_from = date_to picks one night. `telescope` / "
+         "`camera` count only that equipment's frames. `include_rigs` adds "
+         "`rigs` per night: frames and integration seconds per telescope + "
+         "camera pair, with the targets each imaged. A rig without a "
+         "`telescope` or `camera` is frames that do not name one; "
+         "`unresolved_frames` are frames matched to no target. A night's "
+         "rigs add up to its totals.",
          ListNightsArgs, list_nights),
     Tool("get_library_stats", "Get library statistics",
          "Whole-library overview: totals, top targets, integration per filter, "

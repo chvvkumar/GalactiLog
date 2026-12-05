@@ -911,20 +911,124 @@ async def search(
 
 @router.get("/nights", response_model=list[s.Night])
 async def list_nights(
-    year: int | None = Query(None),
+    year: int | None = Query(None, description="Only nights in this year."),
+    date_from: str | None = Query(None, pattern=_NIGHT, description="First night, YYYY-MM-DD, inclusive."),
+    date_to: str | None = Query(None, pattern=_NIGHT, description="Last night, YYYY-MM-DD, inclusive."),
+    telescope: str | None = Query(None, description="Only frames from this telescope. A raw or a canonical name."),
+    camera: str | None = Query(None, description="Only frames from this camera. A raw or a canonical name."),
+    include_rigs: bool = Query(False, description="Add what each telescope + camera pair got each night."),
     session: AsyncSession = Depends(get_session),
 ):
-    from app.api.stats import get_calendar
+    """The imaging calendar: LIGHT frames per night, oldest night first.
 
-    entries = await get_calendar(year=year, session=session, user=None)
+    The same rules as the dashboard calendar (app.api.stats.get_calendar):
+    a frame belongs to its session_date night, frames without one are left
+    out, and with no year and no dates the window is the last 365 days by
+    capture time. year, date_from and date_to combine as an intersection,
+    and any of them replaces the 365-day window.
+
+    telescope / camera narrow every number to that equipment's frames, as on
+    GET /rigs; an unknown name gives an empty list. include_rigs adds each
+    night's per-rig totals with the targets imaged; a night's rigs add up to
+    its own frames and seconds (see NightRig).
+    """
+    first = _parse_night(date_from, "date_from") if date_from is not None else None
+    last = _parse_night(date_to, "date_to") if date_to is not None else None
+
+    f = await _rig_frames(session, telescope, camera, named_rigs_only=False)
+    where = [f.c.night.isnot(None)]
+    if year:
+        where.append(func.extract("year", f.c.night) == year)
+    if first is not None:
+        where.append(f.c.night >= first)
+    if last is not None:
+        where.append(f.c.night <= last)
+    if not year and first is None and last is None:
+        # get_calendar's default window, kept to the letter (naive UTC).
+        cutoff = dt.datetime.utcnow() - dt.timedelta(days=365)
+        where.append(f.c.captured >= cutoff)
+
+    if include_rigs:
+        # Night totals, rig totals and per-target rows from one scan.
+        # GROUPING() is 1 where a column is rolled up, which is what tells a
+        # night row from the rig row of frames naming no telescope or camera,
+        # and a rig row from the per-target row of unresolved frames (all of
+        # those carry nulls).
+        tel_col, cam_col, target_col = f.c.telescope, f.c.camera, f.c.target_id
+        is_night = func.grouping(f.c.telescope)
+        is_rig = func.grouping(f.c.target_id)
+        grouping = [func.grouping_sets(
+            tuple_(f.c.night),
+            tuple_(f.c.night, f.c.telescope, f.c.camera),
+            tuple_(f.c.night, f.c.telescope, f.c.camera, f.c.target_id),
+        )]
+    else:
+        tel_col = cam_col = target_col = null()
+        is_night = is_rig = literal(1)
+        grouping = [f.c.night]
+
+    rows = (await session.execute(
+        select(
+            f.c.night,
+            tel_col.label("telescope"),
+            cam_col.label("camera"),
+            target_col.label("target_id"),
+            is_night.label("is_night"),
+            is_rig.label("is_rig"),
+            func.count().label("frames"),
+            func.coalesce(func.sum(f.c.exposure), 0).label("seconds"),
+            func.count(distinct(f.c.target_id)).label("targets"),
+        ).where(*where).group_by(*grouping)
+    )).all()
+
+    names: dict = {}
+    target_ids = {r.target_id for r in rows if r.target_id is not None}
+    if target_ids:
+        names = dict((await session.execute(
+            select(Target.id, Target.primary_name).where(Target.id.in_(target_ids))
+        )).all())
+
+    rigs: dict[tuple, s.NightRig] = {}
+    for r in rows:
+        if r.is_night:
+            continue
+        key = (r.night, r.telescope, r.camera)
+        rig = rigs.get(key)
+        if rig is None:
+            rig = rigs[key] = s.NightRig(
+                telescope=r.telescope, camera=r.camera, frames=0, integration_seconds=0,
+            )
+        if r.is_rig:
+            rig.frames = r.frames
+            rig.integration_seconds = float(r.seconds)
+        elif r.target_id is None:
+            rig.unresolved_frames = r.frames
+            rig.unresolved_integration_seconds = float(r.seconds)
+        else:
+            rig.targets.append(s.NightRigTarget(
+                id=str(r.target_id),
+                name=names.get(r.target_id) or str(r.target_id),
+                frames=r.frames,
+                integration_seconds=float(r.seconds),
+            ))
+
+    by_night: dict = {}
+    for (night, _, _), rig in rigs.items():
+        rig.targets.sort(key=lambda t: (-t.frames, t.name))
+        by_night.setdefault(night, []).append(rig)
+
     return [
         s.Night(
-            date=e.date,
-            integration_seconds=e.integration_seconds,
-            targets=e.target_count,
-            frames=e.frame_count,
+            date=str(r.night),
+            integration_seconds=float(r.seconds),
+            targets=r.targets,
+            frames=r.frames,
+            rigs=sorted(
+                by_night.get(r.night, []),
+                key=lambda g: (-g.frames, g.telescope or "", g.camera or ""),
+            ) if include_rigs else None,
         )
-        for e in entries
+        for r in sorted((r for r in rows if r.is_night), key=lambda r: r.night)
     ]
 
 
@@ -1038,9 +1142,14 @@ def _rounded(value) -> float | None:
 
 async def _rig_frames(
     session: AsyncSession, telescope: str | None = None, camera: str | None = None,
+    named_rigs_only: bool = True,
 ):
     """LIGHT frames naming both a telescope and a camera, as a subquery whose
     telescope, camera and filter columns are already canonical names.
+
+    named_rigs_only=False keeps the frames that name neither or only one
+    (their telescope / camera column is null). A telescope or camera filter
+    still drops those, as it can only match a name.
 
     The alias map is applied per frame here and the callers group on the
     result, so several raw spellings of one rig aggregate as one group and a
@@ -1054,11 +1163,9 @@ async def _rig_frames(
     )
 
     filter_map, cam_map, tel_map = await load_alias_maps(session)
-    where = [
-        Image.image_type == "LIGHT",
-        Image.telescope.isnot(None),
-        Image.camera.isnot(None),
-    ]
+    where = [Image.image_type == "LIGHT"]
+    if named_rigs_only:
+        where += [Image.telescope.isnot(None), Image.camera.isnot(None)]
     # A raw spelling and the canonical name both select the whole rig: fold
     # to canonical, then match every spelling stored under it.
     if telescope is not None:
@@ -1075,6 +1182,7 @@ async def _rig_frames(
             _norm_case(Image.filter_used, filter_map).label("filter"),
             Image.exposure_time.label("exposure"),
             Image.session_date.label("night"),
+            Image.capture_date.label("captured"),
             Image.resolved_target_id.label("target_id"),
             func.nullif(Image.median_hfr, 0).label("hfr"),
             # Already arcseconds at rest; never plate-scaled.

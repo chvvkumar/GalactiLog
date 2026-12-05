@@ -66,7 +66,7 @@ Every key:
 | `get_session` | One night: per-filter breakdown, quality, PHD2 guiding, weather |
 | `list_target_frames` | Per-frame measurements, paged; can narrow to a night or filter, sort, and range on a metric |
 | `get_acquisition_export` | AstroBin-style acquisition table |
-| `list_nights` | The imaging calendar |
+| `list_nights` | The imaging calendar, optionally for a date range and broken down per telescope and camera pair |
 | `get_library_stats` | Whole-library totals, filters and equipment |
 | `get_guiding_stats` | Guiding performance per telescope |
 | `list_equipment` | Every camera, telescope and filter in the library |
