@@ -379,7 +379,12 @@ async def get_target_integration(a: TargetIntegrationArgs, session: AsyncSession
         min_stars=a.min_stars, max_guiding_rms=a.max_guiding_rms, max_airmass=a.max_airmass,
         session=session,
     )
-    return _dump(out)
+    data = _dump(out)
+    # With no cuts the per-metric counts are empty on every group: noise.
+    for obj in (data, *data.get("groups", [])):
+        if not obj.get("unmeasured_by_metric"):
+            obj.pop("unmeasured_by_metric", None)
+    return data
 
 
 class ListMosaicsArgs(_Args):
@@ -654,10 +659,13 @@ _TOOLS = [
          "them. HFR is in pixels, so the same value means different seeing on "
          "rigs with different plate scales: that is why results are per rig, "
          "and a max_hfr cut is best chosen for one rig (narrow with "
-         "`telescope` / `camera`). FWHM and guiding RMS are arcseconds. A "
-         "frame with no value for a cut's metric is NOT counted as usable and "
-         "is counted in missing_metric_frames instead; a 0 HFR, FWHM, "
-         "eccentricity or guiding RMS counts as no value. Narrow with "
+         "`telescope` / `camera`). FWHM and guiding RMS are arcseconds. Every "
+         "frame is exactly one of usable, rejected (measured, failed a cut) or "
+         "unmeasured (no value for a cut's metric, so NOT counted as usable). "
+         "Rigs that never recorded a metric show up as unmeasured, not "
+         "rejected: report those as unmeasured rather than bad. "
+         "unmeasured_by_metric names the metric each was missing. A 0 HFR, "
+         "FWHM, eccentricity or guiding RMS counts as no value. Narrow with "
          "date_from / date_to (inclusive) and `filter`.",
          TargetIntegrationArgs, get_target_integration),
     Tool("list_mosaics", "List mosaics",

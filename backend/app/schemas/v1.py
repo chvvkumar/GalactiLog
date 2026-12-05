@@ -338,8 +338,11 @@ class IntegrationCuts(BaseModel):
 class IntegrationGroup(BaseModel):
     """One telescope + camera + filter combination, by canonical name.
 
-    usable_* count the frames that pass every cut; a frame with no value for
-    a cut's metric does not, and is also counted in missing_metric_frames.
+    Every frame is exactly one of usable (passes every cut), rejected
+    (measured on every cut's metric, fails at least one) or unmeasured (no
+    value for at least one cut's metric). unmeasured_by_metric counts, per
+    cut given, the frames with no value for it; a frame missing two metrics
+    counts under both.
     """
 
     telescope: str | None = None
@@ -349,7 +352,11 @@ class IntegrationGroup(BaseModel):
     integration_seconds: float
     usable_frames: int
     usable_seconds: float
-    missing_metric_frames: int
+    rejected_frames: int
+    rejected_seconds: float
+    unmeasured_frames: int
+    unmeasured_seconds: float
+    unmeasured_by_metric: dict[str, int] = {}
 
 
 class TargetIntegration(BaseModel):
@@ -362,7 +369,11 @@ class TargetIntegration(BaseModel):
     integration_seconds: float
     usable_frames: int
     usable_seconds: float
-    missing_metric_frames: int
+    rejected_frames: int
+    rejected_seconds: float
+    unmeasured_frames: int
+    unmeasured_seconds: float
+    unmeasured_by_metric: dict[str, int] = {}
     groups: list[IntegrationGroup] = []
 
 

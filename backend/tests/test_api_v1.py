@@ -1186,7 +1186,7 @@ async def _second_rig(Session):
 def _groups(data):
     return [
         (g["telescope"], g["camera"], g["filter"], g["frames"], g["integration_seconds"],
-         g["usable_frames"], g["usable_seconds"], g["missing_metric_frames"])
+         g["usable_frames"], g["usable_seconds"], g["rejected_frames"], g["unmeasured_frames"])
         for g in data["groups"]
     ]
 
@@ -1199,12 +1199,13 @@ async def test_integration_splits_per_rig_and_is_all_usable_without_cuts(v1env):
     assert (data["target_id"], data["name"]) == (v1env.target, "M 42")
     # Most integration first. The FLAT and NGC 7000's frame count nowhere.
     assert _groups(data) == [
-        ("Esprit 100", "ASI2600MM", "Ha", 4, 1200.0, 4, 1200.0, 0),
-        ("RedCat 51", "ASI533MC", "L", 3, 360.0, 3, 360.0, 0),
+        ("Esprit 100", "ASI2600MM", "Ha", 4, 1200.0, 4, 1200.0, 0, 0),
+        ("RedCat 51", "ASI533MC", "L", 3, 360.0, 3, 360.0, 0, 0),
     ]
     assert (data["frames"], data["integration_seconds"]) == (7, 1560.0)
     assert (data["usable_frames"], data["usable_seconds"]) == (7, 1560.0)
-    assert data["missing_metric_frames"] == 0
+    assert (data["rejected_frames"], data["unmeasured_frames"]) == (0, 0)
+    assert data["unmeasured_by_metric"] == {}
     assert data["cuts"] == {
         "max_hfr": None, "max_fwhm": None, "max_eccentricity": None,
         "min_stars": None, "max_guiding_rms": None, "max_airmass": None,
@@ -1217,26 +1218,33 @@ async def test_integration_cuts_reduce_usable_and_unmeasured_frames_never_pass(v
     base = f"/api/v1/targets/{v1env.target}/integration"
 
     # HFR 2.0 and 2.1 pass on the Esprit, 2.2 and 3.0 fail; on the RedCat the
-    # 0 and the NULL frame are unmeasured, so not usable, and counted missing.
+    # 0 and the NULL frame are unmeasured: not usable, but not rejected either.
     data = await _get_ok(f"{base}?max_hfr=2.15", v1env.read)
     assert _groups(data) == [
-        ("Esprit 100", "ASI2600MM", "Ha", 4, 1200.0, 2, 600.0, 0),
-        ("RedCat 51", "ASI533MC", "L", 3, 360.0, 1, 120.0, 2),
+        ("Esprit 100", "ASI2600MM", "Ha", 4, 1200.0, 2, 600.0, 2, 0),
+        ("RedCat 51", "ASI533MC", "L", 3, 360.0, 1, 120.0, 0, 2),
     ]
-    assert (data["usable_frames"], data["usable_seconds"], data["missing_metric_frames"]) == (3, 720.0, 2)
+    assert (data["usable_frames"], data["usable_seconds"]) == (3, 720.0)
+    assert (data["rejected_frames"], data["rejected_seconds"]) == (2, 600.0)
+    assert (data["unmeasured_frames"], data["unmeasured_seconds"]) == (2, 240.0)
+    assert data["unmeasured_by_metric"] == {"hfr": 2}
+    assert data["groups"][1]["unmeasured_by_metric"] == {"hfr": 2}
     assert data["cuts"]["max_hfr"] == 2.15
 
     # Cuts combine with AND. The RedCat frames carry no FWHM at all.
     data = await _get_ok(f"{base}?max_hfr=2.15&max_fwhm=1.85", v1env.read)
     assert _groups(data) == [
-        ("Esprit 100", "ASI2600MM", "Ha", 4, 1200.0, 1, 300.0, 0),
-        ("RedCat 51", "ASI533MC", "L", 3, 360.0, 0, 0.0, 3),
+        ("Esprit 100", "ASI2600MM", "Ha", 4, 1200.0, 1, 300.0, 3, 0),
+        ("RedCat 51", "ASI533MC", "L", 3, 360.0, 0, 0.0, 0, 3),
     ]
+    # Per metric, a frame missing both counts under both.
+    assert data["unmeasured_by_metric"] == {"hfr": 2, "fwhm": 3}
 
     # No seeded frame has a star count or guiding RMS: nothing is usable.
     for cut in ("min_stars=1", "max_guiding_rms=5"):
         data = await _get_ok(f"{base}?{cut}", v1env.read)
-        assert (data["frames"], data["usable_frames"], data["missing_metric_frames"]) == (7, 0, 7), cut
+        assert (data["frames"], data["usable_frames"], data["unmeasured_frames"]) == (7, 0, 7), cut
+        assert data["rejected_frames"] == 0, cut
 
 
 @pytest.mark.asyncio
@@ -1245,7 +1253,7 @@ async def test_integration_narrowed_by_date_rig_and_filter(v1env):
     base = f"/api/v1/targets/{v1env.target}/integration"
 
     data = await _get_ok(f"{base}?date_from=2024-05-11", v1env.read)
-    assert _groups(data) == [("Esprit 100", "ASI2600MM", "Ha", 1, 300.0, 1, 300.0, 0)]
+    assert _groups(data) == [("Esprit 100", "ASI2600MM", "Ha", 1, 300.0, 1, 300.0, 0, 0)]
     assert (data["date_from"], data["date_to"]) == ("2024-05-11", None)
 
     # Both ends inclusive.

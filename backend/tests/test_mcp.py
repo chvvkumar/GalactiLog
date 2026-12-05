@@ -1197,7 +1197,10 @@ async def test_target_integration(env):
     group = {
         "telescope": "Esprit 100", "camera": "ASI2600", "filter": "Ha",
         "frames": 3, "integration_seconds": 900.0,
-        "usable_frames": 2, "usable_seconds": 600.0, "missing_metric_frames": 0,
+        "usable_frames": 2, "usable_seconds": 600.0,
+        "rejected_frames": 1, "rejected_seconds": 300.0,
+        "unmeasured_frames": 0, "unmeasured_seconds": 0.0,
+        "unmeasured_by_metric": {"hfr": 0},
     }
     assert data == {
         "target_id": env.target, "name": "M 42", "cuts": {"max_hfr": 3.0},
@@ -1209,13 +1212,14 @@ async def test_target_integration(env):
     data = await _tool_ok(env.read, "get_target_integration", {
         "target_id": env.target, "date_from": str(D2), "date_to": str(D2), "min_stars": 600,
     })
-    assert (data["frames"], data["usable_frames"], data["missing_metric_frames"]) == (1, 0, 0)
+    assert (data["frames"], data["usable_frames"], data["rejected_frames"], data["unmeasured_frames"]) == (1, 0, 1, 0)
 
     # No guiding RMS was seeded: unmeasured frames are never usable.
     data = await _tool_ok(env.read, "get_target_integration", {
         "target_id": env.target, "max_guiding_rms": 1.0,
     })
-    assert (data["usable_frames"], data["missing_metric_frames"]) == (0, 3)
+    assert (data["usable_frames"], data["rejected_frames"], data["unmeasured_frames"]) == (0, 0, 3)
+    assert data["unmeasured_by_metric"] == {"guiding_rms": 3}
 
     result = await _tool(env.read, "get_target_integration", {"target_id": str(uuid.uuid4())})
     assert result["isError"] is True
@@ -1226,7 +1230,7 @@ async def test_target_integration(env):
 async def test_target_integration_description_explains_the_per_rig_split():
     description = TOOLS["get_target_integration"].description
     assert "pixels" in description and "per rig" in description
-    assert "list_target_frames" in description and "missing_metric_frames" in description
+    assert "list_target_frames" in description and "unmeasured" in description
 
 
 @pytest.mark.asyncio

@@ -735,11 +735,13 @@ async def get_target_integration(
 
     Split per rig because HFR is in pixels: one HFR cut means different
     seeing on rigs with different plate scales. usable_frames and
-    usable_seconds count frames passing EVERY cut given. A frame with no
-    value for a cut's metric is not usable (an unmeasured frame is not known
-    to be good) and is counted in missing_metric_frames; a 0 HFR, FWHM,
-    eccentricity or guiding RMS means "not measured" and counts as missing
-    too. Bounds are inclusive. Names are canonical; frames with no
+    usable_seconds count frames passing EVERY cut given. Every frame is
+    exactly one of usable, rejected (measured on every cut's metric, failed
+    at least one) or unmeasured (no value for at least one cut's metric: not
+    known to be good, so not usable). Rigs that never recorded a metric show
+    up as unmeasured, not rejected; unmeasured_by_metric says which metric
+    each was missing. A 0 HFR, FWHM, eccentricity or guiding RMS means "not
+    measured". Bounds are inclusive. Names are canonical; frames with no
     telescope, camera or filter form groups with that name null.
     """
     from sqlalchemy import and_, false, or_, true
@@ -770,25 +772,25 @@ async def get_target_integration(
         canonical = normalize_filter(filter.strip(), filter_map)
         where.append(Image.filter_used.in_(expand_canonical(canonical, filter_map)))
 
-    # (metric, bound, is_upper). Zeros are nulled as in the rig stats: a 0
+    # (name, metric, bound, is_upper). Zeros are nulled as in the rig stats: a 0
     # HFR would otherwise pass any max_hfr cut. Star counts and airmass keep
     # 0, which a real cut rejects on its own.
     cuts = [
-        (func.nullif(Image.median_hfr, 0), max_hfr, True),
+        ("hfr", func.nullif(Image.median_hfr, 0), max_hfr, True),
         # The same column FRAME_SORT_COLUMNS calls fwhm_arcsec.
-        (func.nullif(Image.fwhm, 0), max_fwhm, True),
-        (func.nullif(Image.eccentricity, 0), max_eccentricity, True),
-        (Image.detected_stars, min_stars, False),
-        (func.nullif(Image.guiding_rms_arcsec, 0), max_guiding_rms, True),
-        (Image.airmass, max_airmass, True),
+        ("fwhm", func.nullif(Image.fwhm, 0), max_fwhm, True),
+        ("eccentricity", func.nullif(Image.eccentricity, 0), max_eccentricity, True),
+        ("stars", Image.detected_stars, min_stars, False),
+        ("guiding_rms", func.nullif(Image.guiding_rms_arcsec, 0), max_guiding_rms, True),
+        ("airmass", Image.airmass, max_airmass, True),
     ]
-    applied = [(col, bound, upper) for col, bound, upper in cuts if bound is not None]
+    applied = [(name, col, bound, upper) for name, col, bound, upper in cuts if bound is not None]
     # A comparison with NULL is NULL, so a frame missing any cut metric is
     # never counted by the FILTER below: the conservative reading.
     usable = and_(*[
-        col <= bound if upper else col >= bound for col, bound, upper in applied
+        col <= bound if upper else col >= bound for _, col, bound, upper in applied
     ]) if applied else true()
-    missing = or_(*[col.is_(None) for col, _, _ in applied]) if applied else false()
+    missing = or_(*[col.is_(None) for _, col, _, _ in applied]) if applied else false()
 
     # Canonical names are computed in a subquery and grouped on outside: the
     # alias CASE carries bound parameters, and Postgres would not see the
@@ -801,6 +803,7 @@ async def get_target_integration(
             func.coalesce(Image.exposure_time, 0).label("exposure"),
             usable.label("usable"),
             missing.label("missing"),
+            *[col.is_(None).label(f"no_{name}") for name, col, _, _ in applied],
         )
         .where(*where)
         .subquery()
@@ -813,15 +816,23 @@ async def get_target_integration(
             func.count().filter(f.c.usable).label("usable_frames"),
             func.coalesce(func.sum(f.c.exposure).filter(f.c.usable), 0).label("usable_seconds"),
             func.count().filter(f.c.missing).label("missing"),
+            func.coalesce(func.sum(f.c.exposure).filter(f.c.missing), 0).label("missing_seconds"),
+            *[func.count().filter(f.c[f"no_{name}"]).label(f"no_{name}") for name, _, _, _ in applied],
         ).group_by(f.c.telescope, f.c.camera, f.c.filter)
     )).all()
 
+    names = [name for name, _, _, _ in applied]
     groups = [
         s.IntegrationGroup(
             telescope=r.telescope, camera=r.camera, filter=r.filter,
             frames=r.frames, integration_seconds=float(r.seconds),
             usable_frames=r.usable_frames, usable_seconds=float(r.usable_seconds),
-            missing_metric_frames=r.missing,
+            # Whatever is neither usable nor unmeasured was measured and failed.
+            rejected_frames=r.frames - r.usable_frames - r.missing,
+            rejected_seconds=round(float(r.seconds) - float(r.usable_seconds) - float(r.missing_seconds), 3),
+            unmeasured_frames=r.missing,
+            unmeasured_seconds=float(r.missing_seconds),
+            unmeasured_by_metric={n: r._mapping[f"no_{n}"] for n in names},
         )
         for r in sorted(rows, key=lambda r: (
             -float(r.seconds), r.telescope or "", r.camera or "", r.filter or "",
@@ -840,7 +851,11 @@ async def get_target_integration(
         integration_seconds=sum(g.integration_seconds for g in groups),
         usable_frames=sum(g.usable_frames for g in groups),
         usable_seconds=sum(g.usable_seconds for g in groups),
-        missing_metric_frames=sum(g.missing_metric_frames for g in groups),
+        rejected_frames=sum(g.rejected_frames for g in groups),
+        rejected_seconds=sum(g.rejected_seconds for g in groups),
+        unmeasured_frames=sum(g.unmeasured_frames for g in groups),
+        unmeasured_seconds=sum(g.unmeasured_seconds for g in groups),
+        unmeasured_by_metric={n: sum(g.unmeasured_by_metric[n] for g in groups) for n in names},
         groups=groups,
     )
 
