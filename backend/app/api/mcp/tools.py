@@ -209,11 +209,21 @@ class ListTargetFramesArgs(_Args):
         description=(
             "Columns to return per frame. Ask only for what the question needs: "
             "a target can have thousands of frames. Defaults to "
-            + ", ".join(_DEFAULT_FRAME_FIELDS) + "."
+            + ", ".join(_DEFAULT_FRAME_FIELDS) + ". "
+            "Pointing is available on request: ra / dec (frame centre, J2000 "
+            "degrees) and rotator_angle (the rotator's mechanical angle from the "
+            "header, not a plate-solved position angle); together they group "
+            "frames into framings or mosaic panels."
         ),
     )
     date: str | None = Field(
         None, pattern=_DATE, description="Only this session night, YYYY-MM-DD, from list_target_sessions.",
+    )
+    date_from: str | None = Field(
+        None, pattern=_DATE, description="Only nights on or after this, YYYY-MM-DD. Not with `date`.",
+    )
+    date_to: str | None = Field(
+        None, pattern=_DATE, description="Only nights on or before this, YYYY-MM-DD. Not with `date`.",
     )
     filter: str | None = Field(None, min_length=1, max_length=50, description="Only this filter, e.g. 'Ha'.")
     sort_by: FrameSort = Field(
@@ -232,11 +242,18 @@ class ListTargetFramesArgs(_Args):
             raise ValueError("min_value and max_value need `metric` to say what they bound")
         return self
 
+    @model_validator(mode="after")
+    def _one_night_or_a_range(self):
+        if self.date is not None and (self.date_from is not None or self.date_to is not None):
+            raise ValueError("give either `date` or `date_from` / `date_to`, not both")
+        return self
+
 
 async def list_target_frames(a: ListTargetFramesArgs, session: AsyncSession, key: ApiKey) -> dict:
     page = await v1.list_target_frames(
         target_id=a.target_id, page=a.page, page_size=a.page_size,
-        date=a.date, filter=a.filter, sort_by=a.sort_by, sort_dir=a.sort_dir,
+        date=a.date, date_from=a.date_from, date_to=a.date_to,
+        filter=a.filter, sort_by=a.sort_by, sort_dir=a.sort_dir,
         metric=a.metric, min_value=a.min_value, max_value=a.max_value,
         session=session,
     )
@@ -525,10 +542,12 @@ _TOOLS = [
     Tool("list_target_frames", "List a target's frames",
          "Per-frame measurements for a target's light frames, paged, in "
          "capture order unless `sort_by` says otherwise. Narrow to one night "
-         "with `date` or one filter with `filter`, and to a range of one "
+         "with `date` or a range of nights with `date_from` / `date_to`, to "
+         "one filter with `filter`, and to a range of one "
          "measurement with `metric` plus `min_value` / `max_value`; a range "
          "drops frames where that measurement is null. Choose the columns "
-         "with `fields`.",
+         "with `fields`; ra, dec and rotator_angle give each frame's pointing "
+         "for grouping frames into framings.",
          ListTargetFramesArgs, list_target_frames),
     Tool("get_acquisition_export", "Get acquisition table",
          "AstroBin-style acquisition summary for a target: one row per night "

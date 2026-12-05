@@ -17,7 +17,7 @@ tests/test_schema_name_collisions.py is the check.
 
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints
 
 
 class Position(BaseModel):
@@ -186,6 +186,22 @@ class Frame(BaseModel):
     ambient_temp: float | None = None
     humidity: float | None = None
     cloud_cover: float | None = None
+    # Pointing, derived from the FITS header (decimal RA/DEC, else
+    # sexagesimal OBJCTRA/OBJCTDEC). The header itself is never exposed.
+    ra: float | None = Field(
+        None, description="Frame centre right ascension, J2000 degrees, from the FITS header.",
+    )
+    dec: float | None = Field(
+        None, description="Frame centre declination, J2000 degrees, from the FITS header.",
+    )
+    rotator_angle: float | None = Field(
+        None,
+        description=(
+            "Rotator mechanical angle in degrees, as written to the FITS header. "
+            "Not a plate-solved sky position angle: compare it only between "
+            "frames from the same rig."
+        ),
+    )
 
 
 class FramePage(BaseModel):

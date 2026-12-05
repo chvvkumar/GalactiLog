@@ -600,6 +600,83 @@ async def test_frames_bad_filter_arguments(v1env):
         assert resp.status_code == 422, f"{query} -> {resp.status_code}: {resp.text}"
 
 
+@pytest.mark.asyncio
+async def test_frames_filtered_by_night_range(v1env):
+    base = f"/api/v1/targets/{v1env.target}/frames"
+    data = await _get_ok(f"{base}?date_from=2024-05-11", v1env.read)
+    assert data["total"] == 1 and data["items"][0]["session_date"] == "2024-05-11"
+
+    data = await _get_ok(f"{base}?date_to=2024-05-10", v1env.read)
+    assert data["total"] == 3
+    assert {r["session_date"] for r in data["items"]} == {"2024-05-10"}
+
+    # Both ends are inclusive.
+    data = await _get_ok(f"{base}?date_from=2024-05-10&date_to=2024-05-11", v1env.read)
+    assert data["total"] == 4
+
+    data = await _get_ok(f"{base}?date_from=2024-05-12", v1env.read)
+    assert data["total"] == 0 and data["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_frames_night_and_night_range_do_not_combine(v1env):
+    base = f"/api/v1/targets/{v1env.target}/frames"
+    for query in ("date=2024-05-10&date_from=2024-05-10",
+                  "date=2024-05-10&date_to=2024-05-11"):
+        resp = await _call("GET", f"{base}?{query}", v1env.read)
+        assert resp.status_code == 400, f"{query} -> {resp.status_code}: {resp.text}"
+
+    resp = await _call("GET", f"{base}?date_from=2024-05-11&date_to=2024-05-10", v1env.read)
+    assert resp.status_code == 400, resp.text
+
+    resp = await _call("GET", f"{base}?date_to=2024-02-31", v1env.read)
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["detail"] == "date_to must be YYYY-MM-DD"
+
+    resp = await _call("GET", f"{base}?date_from=yesterday", v1env.read)
+    assert resp.status_code == 422, resp.text
+
+
+@pytest.mark.asyncio
+async def test_frames_carry_pointing_but_not_headers(v1env):
+    """ra / dec come from the header (decimal RA/DEC first, sexagesimal
+    OBJCTRA/OBJCTDEC otherwise) and rotator_angle from the rotator column;
+    the header itself never reaches the response."""
+    d3 = date(2024, 5, 12)
+    async with v1env.Session() as s:
+        for minute, headers, rotator in (
+            # Decimal wins even when the sexagesimal pair disagrees.
+            (0, {"RA": 83.8221, "DEC": -5.3911, "OBJCTRA": "00 00 00",
+                 "OBJCTDEC": "+00 00 00", "SITELAT": SITE_LAT}, 12.5),
+            (1, {"OBJCTRA": "05 35 17", "OBJCTDEC": "-05 23 28", "SITELAT": SITE_LAT}, 192.5),
+            (2, {"SITELAT": SITE_LAT, "SITELONG": SITE_LON}, None),
+        ):
+            s.add(_img(
+                resolved_target_id=TID_A, session_date=d3,
+                capture_date=datetime(2024, 5, 12, 21, minute, tzinfo=timezone.utc),
+                exposure_time=300.0, filter_used="Ha", raw_headers=headers,
+                rotator_position=rotator,
+            ))
+        await s.commit()
+
+    data = await _get_ok(f"/api/v1/targets/{v1env.target}/frames?date=2024-05-12", v1env.read)
+    decimal, sexagesimal, bare = data["items"]
+
+    assert decimal["ra"] == pytest.approx(83.8221)
+    assert decimal["dec"] == pytest.approx(-5.3911)
+    assert decimal["rotator_angle"] == 12.5
+
+    assert sexagesimal["ra"] == pytest.approx((5 + 35 / 60 + 17 / 3600) * 15)
+    assert sexagesimal["dec"] == pytest.approx(-(5 + 23 / 60 + 28 / 3600))
+    assert sexagesimal["rotator_angle"] == 192.5
+
+    assert bare["ra"] is None and bare["dec"] is None and bare["rotator_angle"] is None
+
+    keys = _all_keys(data)
+    _assert_no_leak(data, "frames with pointing")
+    assert not keys & {"raw_headers", "RA", "DEC", "OBJCTRA", "OBJCTDEC", "SITELAT", "SITELONG"}, keys
+
+
 # ---------------------------------------------------------------------------
 # Filtered target listing
 # ---------------------------------------------------------------------------

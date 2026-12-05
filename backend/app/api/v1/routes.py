@@ -40,6 +40,7 @@ from app.schemas.stats_guiding import GuidingStatsResponse
 from app.schemas.target import NotesUpdate
 from app.schemas import v1 as s
 from app.services import target_aggregation
+from app.services.coordinates import frame_coords
 from app.services.mosaic_stats import list_mosaic_summaries
 from app.services.normalization import (
     expand_canonical, load_alias_maps, normalize_equipment, normalize_filter,
@@ -452,6 +453,8 @@ def _session_guiding(g) -> s.SessionGuiding | None:
     )
 
 
+_POINTING_KEYS = ("RA", "DEC", "OBJCTRA", "OBJCTDEC")
+
 _FRAME_COLS = (
     Image.id, Image.capture_date, Image.session_date, Image.filter_used,
     Image.exposure_time, Image.telescope, Image.camera, Image.median_hfr,
@@ -461,7 +464,11 @@ _FRAME_COLS = (
     Image.adu_median, Image.adu_stdev, Image.sky_quality, Image.camera_gain,
     Image.sensor_temp, Image.focuser_position, Image.focuser_temp,
     Image.altitude_deg, Image.airmass, Image.ambient_temp, Image.humidity,
-    Image.cloud_cover,
+    Image.cloud_cover, Image.rotator_position,
+    # Only the four pointing keys leave the database, never the whole header
+    # blob; frame_coords turns them into the frame centre and nothing else
+    # from raw_headers reaches the response.
+    *(Image.raw_headers[k].label(f"hdr_{k.lower()}") for k in _POINTING_KEYS),
 )
 
 # Public name -> column for sort_by and metric. A fixed map: the caller's
@@ -485,6 +492,8 @@ def _frame_selection(
     target_id: uuid.UUID,
     *,
     night: dt.date | None,
+    night_from: dt.date | None = None,
+    night_to: dt.date | None = None,
     filter_names: list[str] | None,
     sort_by: str,
     sort_dir: str,
@@ -514,6 +523,10 @@ def _frame_selection(
     where = [Image.resolved_target_id == target_id, Image.image_type == "LIGHT"]
     if night is not None:
         where.append(Image.session_date == night)
+    if night_from is not None:
+        where.append(Image.session_date >= night_from)
+    if night_to is not None:
+        where.append(Image.session_date <= night_to)
     if filter_names is not None:
         where.append(Image.filter_used.in_(filter_names))
     if metric is not None:
@@ -536,12 +549,28 @@ def _frame_selection(
     return where, order
 
 
+def _frame_pointing(r) -> dict:
+    """ra / dec / rotator_angle for one frame row of _FRAME_COLS."""
+    coords = frame_coords({k: getattr(r, f"hdr_{k.lower()}") for k in _POINTING_KEYS})
+    return {
+        "ra": coords[0] if coords else None,
+        "dec": coords[1] if coords else None,
+        "rotator_angle": r.rotator_position,
+    }
+
+
 @router.get("/targets/{target_id}/frames", response_model=s.FramePage)
 async def list_target_frames(
     target_id: uuid.UUID,
     page: int = Query(1, ge=1),
     page_size: int = Query(200, ge=1, le=1000),
     date: str | None = Query(None, pattern=_NIGHT, description="Only this session night, YYYY-MM-DD."),
+    date_from: str | None = Query(
+        None, pattern=_NIGHT, description="First session night, YYYY-MM-DD, inclusive. Not with `date`.",
+    ),
+    date_to: str | None = Query(
+        None, pattern=_NIGHT, description="Last session night, YYYY-MM-DD, inclusive. Not with `date`.",
+    ),
     filter: str | None = Query(
         None, min_length=1, description="Only this filter. An alias selects the filter it stands for.",
     ),
@@ -557,19 +586,29 @@ async def list_target_frames(
 ):
     """A target's LIGHT frames, in capture order unless sorted otherwise.
 
-    Optionally narrowed to one night, one filter, and a range on one metric;
-    `total` counts the frames left after narrowing. Frames with no value for
+    Optionally narrowed to one night (`date`) or a range of nights
+    (`date_from` / `date_to`, inclusive, not combined with `date`), one
+    filter, and a range on one metric; `total` counts the frames left after
+    narrowing. Frames with no value for
     the sort column come last in either direction, and a metric range leaves
     them out altogether. `filter` in each row is the canonical filter name.
 
     Columns are projected explicitly (never `select(Image)`) so the raw_headers
-    JSONB and file_path never leave the database for this route.
+    JSONB and file_path never leave the database for this route; of the
+    headers only the pointing keys are selected, to derive ra / dec.
     """
+    if date is not None and (date_from is not None or date_to is not None):
+        raise HTTPException(status_code=400, detail="date cannot be combined with date_from or date_to")
+    night_from = _parse_night(date_from, "date_from") if date_from is not None else None
+    night_to = _parse_night(date_to, "date_to") if date_to is not None else None
+    if night_from is not None and night_to is not None and night_from > night_to:
+        raise HTTPException(status_code=400, detail="date_from must not be after date_to")
     await _require_target(session, target_id)
     filter_map, _, _ = await load_alias_maps(session)
     where, order = _frame_selection(
         target_id,
         night=_parse_night(date, "date") if date is not None else None,
+        night_from=night_from, night_to=night_to,
         # Folded to canonical first, so asking by alias and asking by name
         # return the same frames, labelled the same way.
         filter_names=expand_canonical(normalize_filter(filter, filter_map), filter_map)
@@ -623,6 +662,7 @@ async def list_target_frames(
                 ambient_temp=r.ambient_temp,
                 humidity=r.humidity,
                 cloud_cover=r.cloud_cover,
+                **_frame_pointing(r),
             )
             for r in rows
         ],

@@ -939,6 +939,82 @@ async def test_frames_reject_bad_sort_and_range_arguments(env):
 
 
 @pytest.mark.asyncio
+async def test_frames_by_night_range(env):
+    out = await _tool_ok(env.read, "list_target_frames", {
+        "target_id": env.target, "date_from": str(D2), "fields": ["session_date"],
+    })
+    assert out["total"] == 1 and out["items"] == [{"session_date": str(D2)}]
+
+    out = await _tool_ok(env.read, "list_target_frames", {
+        "target_id": env.target, "date_from": str(D1), "date_to": str(D1),
+        "fields": ["session_date"],
+    })
+    assert out["total"] == 2
+
+    out = await _tool_ok(env.read, "list_target_frames", {
+        "target_id": env.target, "date_to": str(D2), "fields": ["session_date"],
+    })
+    assert out["total"] == 3
+
+
+@pytest.mark.asyncio
+async def test_frames_night_and_night_range_do_not_combine(env):
+    result = await _tool(env.read, "list_target_frames", {
+        "target_id": env.target, "date": str(D1), "date_from": str(D1),
+    })
+    assert result["isError"] is True
+    assert "date_from" in result["content"][0]["text"]
+
+    result = await _tool(env.read, "list_target_frames", {
+        "target_id": env.target, "date": str(D1), "date_to": str(D2),
+    })
+    assert result["isError"] is True
+
+
+@pytest.mark.asyncio
+async def test_frames_pointing_is_opt_in_and_headers_stay_hidden(env):
+    d3 = date(2024, 5, 12)
+    async with env.Session() as s:
+        for minute, headers, rotator in (
+            (0, {"RA": 83.8221, "DEC": -5.3911, "SITELAT": "33.1"}, 90.0),
+            (1, {"OBJCTRA": "05 35 17", "OBJCTDEC": "-05 23 28", "SITELAT": "33.1"}, 270.0),
+            (2, {"SITELAT": "33.1", "SITELONG": "-96.8"}, None),
+        ):
+            s.add(Image(
+                id=uuid.uuid4(), file_path=f"/data/{uuid.uuid4()}.fits",
+                file_name="x.fits", image_type="LIGHT", raw_headers=headers,
+                resolved_target_id=TID, session_date=d3,
+                capture_date=datetime(2024, 5, 12, 21, minute, tzinfo=timezone.utc),
+                exposure_time=300.0, filter_used="Ha", rotator_position=rotator,
+            ))
+        await s.commit()
+
+    # Not in the default columns: a model asks for pointing when it needs it.
+    default = await _tool_ok(env.read, "list_target_frames",
+                             {"target_id": env.target, "date": str(d3)})
+    assert all(not {"ra", "dec", "rotator_angle"} & set(f) for f in default["items"])
+
+    out = await _tool_ok(env.read, "list_target_frames", {
+        "target_id": env.target, "date": str(d3),
+        "fields": ["ra", "dec", "rotator_angle"],
+    })
+    decimal, sexagesimal, bare = out["items"]
+    assert decimal["ra"] == pytest.approx(83.8221)
+    assert decimal["dec"] == pytest.approx(-5.3911)
+    assert decimal["rotator_angle"] == 90.0
+    assert sexagesimal["ra"] == pytest.approx((5 + 35 / 60 + 17 / 3600) * 15)
+    assert sexagesimal["dec"] == pytest.approx(-(5 + 23 / 60 + 28 / 3600))
+    assert sexagesimal["rotator_angle"] == 270.0
+    # Nulls are dropped, so a frame with no pointing has none of the keys.
+    assert bare == {}
+    assert not _all_keys(out) & {"RA", "DEC", "OBJCTRA", "OBJCTDEC", "SITELAT", "SITELONG"}
+
+    # The tool tells a model the pointing columns exist.
+    schema = TOOLS["list_target_frames"].describe()["inputSchema"]
+    assert "rotator_angle" in json.dumps(schema)
+
+
+@pytest.mark.asyncio
 async def test_list_targets_filtered_totals_cover_matching_frames(env):
     page = await _tool_ok(env.read, "list_targets")
     assert page["totals_scope"] == "all_frames"
