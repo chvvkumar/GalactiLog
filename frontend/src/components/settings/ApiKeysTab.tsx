@@ -216,7 +216,7 @@ export const ApiKeysTab: Component<{ scope?: ApiKeyScope }> = (props) => {
         <Show when={scope() === "mcp"}>
           <HelpPopover title="MCP Keys">
             <p>An MCP key lets one AI client connect to this library through the MCP endpoint. Create one per client, so each can be revoked on its own. It is sent as a bearer token: <code>Authorization: Bearer glg_mcp_...</code></p>
-            <p>A read key can look up targets, sessions, frames, and statistics. A "Read + act" key can additionally start library scans and replace notes on targets and sessions. No MCP key can point a telescope.</p>
+            <p>A read key can look up targets, sessions, frames, and statistics. A "Read + act" key can additionally start library scans and add to or replace notes on targets and sessions. No MCP key can point a telescope.</p>
             <p>MCP keys are separate from API keys: an MCP key is refused by /api/v1, and an API key is refused by the MCP endpoint.</p>
             <p>The full key is shown once, at creation. If it is lost, revoke it and create another. Revoking takes effect immediately.</p>
           </HelpPopover>

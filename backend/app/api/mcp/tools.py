@@ -23,9 +23,9 @@ program's parser:
 import logging
 import uuid
 from dataclasses import dataclass
-from typing import Any, Awaitable, Callable, Literal
+from typing import Annotated, Any, Awaitable, Callable, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.v1 import routes as v1
@@ -48,6 +48,13 @@ _DEFAULT_FRAME_FIELDS = (
     "fwhm_arcsec", "eccentricity", "star_count", "guiding_rms_arcsec",
 )
 FrameField = Literal[*_FRAME_FIELDS]  # type: ignore[valid-type]
+
+# Taken from the v1 route rather than repeated, so the names a model is
+# offered are exactly the ones the route accepts.
+FrameSort = Literal[*v1.FRAME_SORT_COLUMNS]  # type: ignore[valid-type]
+FrameMetric = Literal[*v1.FRAME_METRICS]  # type: ignore[valid-type]
+ObjectType = Literal[*v1.TARGET_OBJECT_TYPES]  # type: ignore[valid-type]
+Catalog = Literal[*v1.TARGET_CATALOGS]  # type: ignore[valid-type]
 
 
 def _dump(model: BaseModel) -> dict:
@@ -104,12 +111,54 @@ class ListTargetsArgs(_Args):
     include_other_names: bool = Field(
         False, description="Also return each target's aliases. Off by default: the lists are long.",
     )
+    camera: str | None = Field(
+        None, min_length=1, description="Only frames from this camera. Names are in get_library_stats.",
+    )
+    telescope: str | None = Field(
+        None, min_length=1, description="Only frames from this telescope. Names are in get_library_stats.",
+    )
+    # No comma inside a name: the list travels to v1 comma-separated.
+    filters: list[Annotated[str, Field(min_length=1, max_length=50, pattern=r"^[^,]+$")]] | None = Field(
+        None, min_length=1, max_length=10,
+        description="Only frames shot through any of these filters, e.g. ['Ha', 'OIII']. "
+                    "Names are in get_library_stats.",
+    )
+    date_from: str | None = Field(None, pattern=_DATE, description="Only nights on or after this, YYYY-MM-DD.")
+    date_to: str | None = Field(None, pattern=_DATE, description="Only nights on or before this, YYYY-MM-DD.")
+    object_types: list[ObjectType] | None = Field(
+        None, min_length=1, description="Only targets in any of these categories.",
+    )
+    catalog: Catalog | None = Field(None, description="Only targets that belong to this catalog.")
+    avg_hfr_min: float | None = Field(None, description="Target's average HFR, in pixels, at least this.")
+    avg_hfr_max: float | None = Field(None, description="Target's average HFR, in pixels, at most this.")
+    avg_fwhm_arcsec_min: float | None = None
+    avg_fwhm_arcsec_max: float | None = None
+    avg_eccentricity_min: float | None = None
+    avg_eccentricity_max: float | None = None
+    avg_star_count_min: float | None = None
+    avg_star_count_max: float | None = None
+    avg_guiding_rms_arcsec_min: float | None = None
+    avg_guiding_rms_arcsec_max: float | None = None
+    avg_airmass_min: float | None = None
+    avg_airmass_max: float | None = None
 
 
 async def list_targets(a: ListTargetsArgs, session: AsyncSession, key: ApiKey) -> dict:
     page = await v1.list_targets(
         page=a.page, page_size=a.page_size, sort_by=a.sort_by,
-        sort_dir=a.sort_dir, session=session,
+        sort_dir=a.sort_dir,
+        camera=a.camera, telescope=a.telescope,
+        filters=",".join(a.filters) if a.filters else None,
+        date_from=a.date_from, date_to=a.date_to,
+        object_type=",".join(a.object_types) if a.object_types else None,
+        catalog=a.catalog,
+        hfr_min=a.avg_hfr_min, hfr_max=a.avg_hfr_max,
+        fwhm_min=a.avg_fwhm_arcsec_min, fwhm_max=a.avg_fwhm_arcsec_max,
+        eccentricity_min=a.avg_eccentricity_min, eccentricity_max=a.avg_eccentricity_max,
+        stars_min=a.avg_star_count_min, stars_max=a.avg_star_count_max,
+        guiding_rms_min=a.avg_guiding_rms_arcsec_min, guiding_rms_max=a.avg_guiding_rms_arcsec_max,
+        airmass_min=a.avg_airmass_min, airmass_max=a.avg_airmass_max,
+        session=session,
     )
     data = _dump(page)
     if not a.include_other_names:
@@ -163,13 +212,41 @@ class ListTargetFramesArgs(_Args):
             + ", ".join(_DEFAULT_FRAME_FIELDS) + "."
         ),
     )
+    date: str | None = Field(
+        None, pattern=_DATE, description="Only this session night, YYYY-MM-DD, from list_target_sessions.",
+    )
+    filter: str | None = Field(None, min_length=1, max_length=50, description="Only this filter, e.g. 'Ha'.")
+    sort_by: FrameSort = Field(
+        "capture_time", description="Frames with no value for the sort column come last.",
+    )
+    sort_dir: Literal["asc", "desc"] = "asc"
+    metric: FrameMetric | None = Field(
+        None, description="The measurement min_value / max_value apply to.",
+    )
+    min_value: float | None = Field(None, description="Keep frames where `metric` is at least this.")
+    max_value: float | None = Field(None, description="Keep frames where `metric` is at most this.")
+
+    @model_validator(mode="after")
+    def _range_needs_a_metric(self):
+        if self.metric is None and (self.min_value is not None or self.max_value is not None):
+            raise ValueError("min_value and max_value need `metric` to say what they bound")
+        return self
 
 
 async def list_target_frames(a: ListTargetFramesArgs, session: AsyncSession, key: ApiKey) -> dict:
     page = await v1.list_target_frames(
-        target_id=a.target_id, page=a.page, page_size=a.page_size, session=session,
+        target_id=a.target_id, page=a.page, page_size=a.page_size,
+        date=a.date, filter=a.filter, sort_by=a.sort_by, sort_dir=a.sort_dir,
+        metric=a.metric, min_value=a.min_value, max_value=a.max_value,
+        session=session,
     )
     wanted = set(a.fields)
+    # A result ordered or cut by a column the model cannot see reads as
+    # arbitrary, so that column comes along even when `fields` left it out.
+    if a.sort_by != "capture_time":
+        wanted.add(a.sort_by)
+    if a.metric is not None:
+        wanted.add(a.metric)
     data = _dump(page)
     data["items"] = [{k: v for k, v in f.items() if k in wanted} for f in data["items"]]
     return data
@@ -206,6 +283,32 @@ async def get_library_stats(a: NoArgs, session: AsyncSession, key: ApiKey) -> di
 
 async def get_guiding_stats(a: NoArgs, session: AsyncSession, key: ApiKey) -> dict:
     return _dump(await v1.guiding(session=session))
+
+
+async def list_equipment(a: NoArgs, session: AsyncSession, key: ApiKey) -> dict:
+    return _dump(await v1.list_equipment(session=session))
+
+
+class RigStatsArgs(_Args):
+    telescope: str | None = Field(
+        None, min_length=1, max_length=255,
+        description="Only rigs with this telescope, by a name from list_equipment.",
+    )
+    camera: str | None = Field(
+        None, min_length=1, max_length=255,
+        description="Only rigs with this camera, by a name from list_equipment.",
+    )
+    include_filters: bool = Field(
+        False, description="Also break each rig's numbers down per filter.",
+    )
+
+
+async def get_rig_stats(a: RigStatsArgs, session: AsyncSession, key: ApiKey) -> dict:
+    rigs = await v1.list_rigs(
+        telescope=a.telescope, camera=a.camera,
+        include_filters=a.include_filters, session=session,
+    )
+    return {"items": [_dump(r) for r in rigs]}
 
 
 class ListMosaicsArgs(_Args):
@@ -248,6 +351,60 @@ async def _record(session: AsyncSession, key: ApiKey, message: str, details: dic
         )
     except Exception:
         logger.warning("Failed to record MCP tool call in the activity log", exc_info=True)
+
+
+def _mcp_source(key: ApiKey) -> str:
+    # Stamped on every entry an append tool writes, so the user can tell what
+    # a model added from what they typed themselves.
+    return f'MCP key "{key.name}"'
+
+
+class AppendTargetNoteArgs(_Args):
+    target_id: uuid.UUID
+    text: s.NoteText = Field(
+        description=(
+            "The entry to add, 1 to 2000 characters. Stored after the existing "
+            "notes with today's date and this key's name in front of it."
+        ),
+    )
+
+
+async def append_target_note(a: AppendTargetNoteArgs, session: AsyncSession, key: ApiKey) -> dict:
+    out = await v1.append_target_notes(
+        target_id=a.target_id, body=s.NotesAppend(text=a.text),
+        source=_mcp_source(key), session=session,
+    )
+    await _record(
+        session, key, "Target notes appended to through MCP",
+        {"tool": "append_target_note", "target_id": str(a.target_id), "chars": len(a.text)},
+    )
+    return _dump(out)
+
+
+class AppendSessionNoteArgs(_Args):
+    target_id: uuid.UUID
+    date: str = Field(pattern=_DATE, description="Session night, YYYY-MM-DD, from list_target_sessions.")
+    text: s.NoteText = Field(
+        description=(
+            "The entry to add, 1 to 2000 characters. Stored after the night's "
+            "existing notes with today's date and this key's name in front of it."
+        ),
+    )
+
+
+async def append_session_note(a: AppendSessionNoteArgs, session: AsyncSession, key: ApiKey) -> dict:
+    out = await v1.append_session_notes(
+        target_id=a.target_id, date=a.date, body=s.NotesAppend(text=a.text),
+        source=_mcp_source(key), session=session,
+    )
+    await _record(
+        session, key, f"Session notes for {a.date} appended to through MCP",
+        {
+            "tool": "append_session_note", "target_id": str(a.target_id),
+            "date": a.date, "chars": len(a.text),
+        },
+    )
+    return _dump(out)
 
 
 class SetTargetNotesArgs(_Args):
@@ -340,8 +497,15 @@ _TOOLS = [
          "a name into the target_id the other tools take.",
          SearchTargetsArgs, search_targets),
     Tool("list_targets", "List targets",
-         "Page through every imaged target with total integration time, frame "
-         "count, per-filter seconds, equipment and first/last night.",
+         "Page through imaged targets with total integration time, frame "
+         "count, per-filter seconds, equipment and first/last night. Can be "
+         "filtered by camera, telescope, filters, date range, object type, "
+         "catalog and image-quality ranges; camera, telescope and filter names "
+         "come from get_library_stats, and one nobody used matches nothing. "
+         "With a camera, telescope, filter or date filter each target's totals "
+         "cover only the matching frames, and the result says so in "
+         "totals_scope. The avg_* ranges compare each target's average over "
+         "those frames, so they pick targets, not frames.",
          ListTargetsArgs, list_targets),
     Tool("get_target", "Get target",
          "One target in full: coordinates, catalog data, totals and average "
@@ -353,11 +517,18 @@ _TOOLS = [
          TargetIdArgs, list_target_sessions),
     Tool("get_session", "Get one night of a target",
          "One night's detail for a target: per-filter breakdown, camera "
-         "settings, image quality medians, guiding and weather.",
+         "settings, image quality medians and weather. `guiding` is the "
+         "night's PHD2 rollup for that telescope (RMS total/RA/Dec in "
+         "arcseconds, dropped frames, dithers, settle time, calibration "
+         "warnings); it is absent when no guide log covers the night.",
          GetSessionArgs, get_session),
     Tool("list_target_frames", "List a target's frames",
-         "Per-frame measurements for a target's light frames in capture order, "
-         "paged. Choose the columns with `fields`.",
+         "Per-frame measurements for a target's light frames, paged, in "
+         "capture order unless `sort_by` says otherwise. Narrow to one night "
+         "with `date` or one filter with `filter`, and to a range of one "
+         "measurement with `metric` plus `min_value` / `max_value`; a range "
+         "drops frames where that measurement is null. Choose the columns "
+         "with `fields`.",
          ListTargetFramesArgs, list_target_frames),
     Tool("get_acquisition_export", "Get acquisition table",
          "AstroBin-style acquisition summary for a target: one row per night "
@@ -375,6 +546,23 @@ _TOOLS = [
          "Guiding performance per telescope from PHD2 logs: RMS total/RA/Dec, "
          "settle time, and RMS by altitude band.",
          NoArgs, get_guiding_stats),
+    Tool("list_equipment", "List equipment",
+         "Every camera, telescope and filter in the library by its canonical "
+         "name, with frames, integration seconds and (cameras, telescopes) "
+         "nights used. Counts light frames that name both a telescope and a "
+         "camera. Use these names with get_rig_stats.",
+         NoArgs, list_equipment),
+    Tool("get_rig_stats", "Get rig statistics",
+         "Usage and image quality per telescope + camera pair: frames, "
+         "integration seconds, nights, first/last night, targets, and median "
+         "HFR, FWHM, eccentricity and guiding RMS, busiest rig first (at most "
+         "50). Light frames that name both a telescope and a camera. "
+         "median_hfr is in pixels, so it is not comparable between rigs with "
+         "different plate scales; median_fwhm_arcsec is, but only some frames "
+         "carry a FWHM and fwhm_frame_count says how many the median rests "
+         "on. Narrow with `telescope` / `camera` (an unknown name gives an "
+         "empty list); `include_filters` adds a per-filter breakdown.",
+         RigStatsArgs, get_rig_stats),
     Tool("list_mosaics", "List mosaics",
          "Mosaic projects with panel count, totals and completion percentage.",
          ListMosaicsArgs, list_mosaics),
@@ -382,17 +570,37 @@ _TOOLS = [
          "One mosaic with per-panel integration, frames and filter totals.",
          GetMosaicArgs, get_mosaic),
     Tool("get_scan_status", "Get scan status",
-         "Whether a library scan is running, and its progress.",
+         "Whether a library scan is running and how far it is: files "
+         "discovered, new, changed, ingested, failed, removed and skipped, "
+         "plus the PHD2 guide-log pass (phd2_state is 'pending' or 'running' "
+         "until its counts are final). The live counters expire a day after "
+         "a scan; `last_scan` keeps the counts of the last scan that "
+         "ingested files and completed, so a later scan that found nothing "
+         "new or was stopped does not replace it. Counts only, no file names.",
          NoArgs, get_scan_status),
-    Tool("set_target_notes", "Set target notes",
-         "Replace the notes on a target. This overwrites the existing notes: "
-         "read them first with get_target(include_notes=true) and send the "
-         "full text you want kept.",
+    Tool("append_target_note", "Add to target notes",
+         "Add an entry to the end of a target's notes. Existing notes are kept "
+         "untouched and the entry is stamped with today's date and this key's "
+         "name. This is the tool to use for writing notes on a target.",
+         AppendTargetNoteArgs, append_target_note, write=True, idempotent=False),
+    Tool("append_session_note", "Add to session notes",
+         "Add an entry to the end of the notes on one night of a target. "
+         "Existing notes are kept untouched and the entry is stamped with "
+         "today's date and this key's name. This is the tool to use for "
+         "writing notes on a night.",
+         AppendSessionNoteArgs, append_session_note, write=True, idempotent=False),
+    Tool("set_target_notes", "Replace target notes",
+         "Replace ALL the notes on a target, discarding what is there. Only "
+         "when the user explicitly asks to rewrite or clear the notes; to add "
+         "something use append_target_note. Read the notes first with "
+         "get_target(include_notes=true) and send the full text to keep.",
          SetTargetNotesArgs, set_target_notes, write=True, destructive=True),
-    Tool("set_session_notes", "Set session notes",
-         "Replace the notes on one night of a target. This overwrites the "
-         "existing notes: read them first with get_session(include_notes=true) "
-         "and send the full text you want kept.",
+    Tool("set_session_notes", "Replace session notes",
+         "Replace ALL the notes on one night of a target, discarding what is "
+         "there. Only when the user explicitly asks to rewrite or clear the "
+         "notes; to add something use append_session_note. Read the notes "
+         "first with get_session(include_notes=true) and send the full text "
+         "to keep.",
          SetSessionNotesArgs, set_session_notes, write=True, destructive=True),
     Tool("start_scan", "Start a library scan",
          "Scan the FITS library for new files. If a scan is already running, "

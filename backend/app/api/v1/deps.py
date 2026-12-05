@@ -114,6 +114,17 @@ async def authenticate_bearer(
     return key
 
 
+async def charge_key(key: ApiKey) -> bool:
+    """Count one more request against a key that is already authenticated.
+
+    For a surface where one HTTP request can carry several units of work (an
+    MCP batch): authenticate_bearer charged the request once, and each further
+    unit is charged here so the batch costs what the same calls would have
+    cost sent one by one. True once the key's budget is spent.
+    """
+    return await _count_hit(str(key.id), RATE_LIMIT)
+
+
 async def require_read_key(
     request: Request,
     session: AsyncSession = Depends(get_session),

@@ -49,7 +49,10 @@ MID = uuid.UUID("cccccccc-3333-4333-8333-cccccccccccc")
 D1 = date(2024, 5, 10)
 D2 = date(2024, 5, 11)
 
-WRITE_TOOLS = {"set_target_notes", "set_session_notes", "start_scan"}
+WRITE_TOOLS = {
+    "append_target_note", "append_session_note",
+    "set_target_notes", "set_session_notes", "start_scan",
+}
 
 # Nothing an MCP tool returns may carry these, at any depth.
 FORBIDDEN_KEYS = {"file_path", "file_name", "raw_headers", "thumbnail_path", "source_relative"}
@@ -400,6 +403,106 @@ async def test_batch_answers_requests_and_skips_notifications(env):
     assert [r["id"] for r in replies] == ["a", "b"]
 
 
+def _call_msg(msg_id, name, arguments):
+    return {"jsonrpc": "2.0", "id": msg_id, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}}
+
+
+@pytest.mark.asyncio
+async def test_batch_at_the_size_limit_is_answered(env):
+    from app.api.mcp import MAX_BATCH
+
+    resp = await _http("POST", "/api/mcp", env.read, json=[
+        {"jsonrpc": "2.0", "id": i, "method": "ping"} for i in range(MAX_BATCH)
+    ])
+    assert resp.status_code == 200, resp.text
+    assert [r["id"] for r in resp.json()] == list(range(MAX_BATCH))
+    assert all(r["result"] == {} for r in resp.json())
+
+
+@pytest.mark.asyncio
+async def test_oversize_batch_is_refused_whole_and_nothing_runs(env):
+    from app.api.mcp import MAX_BATCH
+
+    resp = await _http("POST", "/api/mcp", env.write, json=[
+        _call_msg(i, "set_target_notes", {"target_id": env.target, "notes": "wiped"})
+        for i in range(MAX_BATCH + 1)
+    ])
+    assert resp.status_code == 400, resp.text
+    body = resp.json()
+    # One error for the batch, not one per message.
+    assert isinstance(body, dict)
+    assert body["error"]["code"] == -32600
+    assert str(MAX_BATCH) in body["error"]["message"]
+
+    async with env.Session() as s:
+        assert (await s.get(Target, TID)).notes == "original notes"
+
+
+@pytest.mark.asyncio
+async def test_batch_of_tool_calls_is_charged_per_call(env):
+    """The rate limit counts HTTP requests, so each tool call after the first
+    in a batch is charged on top: three calls cost three, as they would have
+    sent one by one. Messages that are not tool calls cost nothing extra."""
+    import app.api.v1.deps as deps
+
+    hits = []
+
+    async def spy(name, limit):
+        hits.append(name)
+        return False
+
+    with patch.object(deps, "_count_hit", spy):
+        resp = await _http("POST", "/api/mcp", env.read, json=[
+            {"jsonrpc": "2.0", "id": "p", "method": "ping"},
+            _call_msg("a", "get_target", {"target_id": env.target}),
+            _call_msg("b", "get_target", {"target_id": env.target}),
+            {"jsonrpc": "2.0", "id": "l", "method": "tools/list"},
+            _call_msg("c", "get_target", {"target_id": env.target}),
+        ])
+        assert resp.status_code == 200, resp.text
+        assert all("result" in r for r in resp.json()), resp.text
+        assert len(hits) == 3 and len(set(hits)) == 1, hits
+
+        # A request that is not a batch is charged once, as before.
+        hits.clear()
+        await _tool_ok(env.read, "get_target", {"target_id": env.target})
+        assert len(hits) == 1, hits
+
+
+@pytest.mark.asyncio
+async def test_batch_stops_running_once_the_rate_limit_is_spent(env):
+    import app.api.v1.deps as deps
+
+    hits = []
+
+    async def spy(name, limit):
+        hits.append(name)
+        # Hit 1 is the HTTP request, hit 2 the second tool call; the third
+        # tool call is the one that finds the budget spent.
+        return len(hits) >= 3
+
+    with patch.object(deps, "_count_hit", spy):
+        resp = await _http("POST", "/api/mcp", env.write, json=[
+            _call_msg("a", "get_target", {"target_id": env.target}),
+            _call_msg("b", "get_target", {"target_id": env.target}),
+            _call_msg("c", "append_target_note", {"target_id": env.target, "text": "late"}),
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": "d", "method": "ping"},
+            _call_msg("e", "get_target", {"target_id": env.target}),
+        ])
+    assert resp.status_code == 200, resp.text
+    replies = {r["id"]: r for r in resp.json()}
+    assert list(replies) == ["a", "b", "c", "d", "e"]
+    assert "result" in replies["a"] and "result" in replies["b"]
+    for refused in ("c", "d", "e"):
+        assert replies[refused]["error"] == {"code": -32000, "message": "Rate limit exceeded"}
+    # Nothing is charged for what was refused, and the refused write did not run.
+    assert len(hits) == 3, hits
+    async with env.Session() as s:
+        assert (await s.get(Target, TID)).notes == "original notes"
+
+
 @pytest.mark.asyncio
 async def test_get_is_405(env):
     """No server-to-client stream is offered, which the spec says to answer
@@ -498,6 +601,200 @@ async def test_write_key_sets_session_notes(env):
     assert out["notes"] == "clear night"
 
 
+# Appending: the write a model is steered to, because it cannot remove text.
+
+_STAMP = r'\[\d{4}-\d{2}-\d{2} via MCP key "claude-rw"\] '
+
+
+async def _session_notes(env, d=D1):
+    async with env.Session() as s:
+        return (await s.execute(text(
+            "SELECT notes FROM session_notes WHERE target_id = :t AND session_date = :d"
+        ), {"t": TID, "d": d})).scalar_one_or_none()
+
+
+@pytest.mark.asyncio
+async def test_append_keeps_existing_target_notes_and_stamps_the_entry(env):
+    import re
+
+    out = await _tool_ok(env.write, "append_target_note",
+                         {"target_id": env.target, "text": "  core is blown out  "})
+    async with env.Session() as s:
+        notes = (await s.get(Target, TID)).notes
+    # Old text first and untouched, a blank line, then the stamped entry
+    # naming the key, with the caller's surrounding whitespace dropped.
+    assert re.fullmatch("original notes\n\n" + _STAMP + "core is blown out", notes), notes
+    # The result reports the new length and never the notes themselves.
+    assert out == {"status": "ok", "notes_length": len(notes)}
+
+
+@pytest.mark.asyncio
+async def test_append_to_empty_target_notes_has_no_leading_separator(env):
+    import re
+
+    for empty in (None, ""):
+        async with env.Session() as s:
+            (await s.get(Target, TID)).notes = empty
+            await s.commit()
+        await _tool_ok(env.write, "append_target_note",
+                       {"target_id": env.target, "text": "first"})
+        async with env.Session() as s:
+            notes = (await s.get(Target, TID)).notes
+        assert re.fullmatch(_STAMP + "first", notes), notes
+
+
+@pytest.mark.asyncio
+async def test_append_session_note_creates_the_row_then_adds_to_it(env):
+    import re
+
+    assert await _session_notes(env) is None
+    out = await _tool_ok(env.write, "append_session_note",
+                         {"target_id": env.target, "date": str(D1), "text": "thin cloud"})
+    first = await _session_notes(env)
+    assert re.fullmatch(_STAMP + "thin cloud", first), first
+    assert out == {"status": "ok", "notes_length": len(first)}
+
+    out = await _tool_ok(env.write, "append_session_note",
+                         {"target_id": env.target, "date": str(D1), "text": "cleared by 2am"})
+    both = await _session_notes(env)
+    assert re.fullmatch(_STAMP + "thin cloud\n\n" + _STAMP + "cleared by 2am", both), both
+    assert out["notes_length"] == len(both)
+
+    # And it is the same text the read tool returns.
+    seen = await _tool_ok(env.read, "get_session",
+                          {"target_id": env.target, "date": str(D1), "include_notes": True})
+    assert seen["notes"] == both
+
+
+@pytest.mark.asyncio
+async def test_two_target_appends_keep_both_entries(env):
+    await _tool_ok(env.write, "append_target_note", {"target_id": env.target, "text": "one"})
+    await _tool_ok(env.write, "append_target_note", {"target_id": env.target, "text": "two"})
+    async with env.Session() as s:
+        notes = (await s.get(Target, TID)).notes
+    assert notes.startswith("original notes\n\n")
+    assert notes.index("] one") < notes.index("] two")
+    assert notes.count("\n\n") == 2
+
+
+@pytest.mark.asyncio
+async def test_read_key_cannot_see_or_call_the_append_tools(env):
+    names = {t["name"] for t in (await _rpc(env.read, "tools/list"))["result"]["tools"]}
+    assert not names & {"append_target_note", "append_session_note"}
+
+    for name, arguments in (
+        ("append_target_note", {"target_id": env.target, "text": "nope"}),
+        ("append_session_note", {"target_id": env.target, "date": str(D1), "text": "nope"}),
+    ):
+        data = await _rpc(env.read, "tools/call", {"name": name, "arguments": arguments})
+        assert data["error"]["code"] == -32602
+
+    async with env.Session() as s:
+        assert (await s.get(Target, TID)).notes == "original notes"
+    assert await _session_notes(env) is None
+
+
+@pytest.mark.asyncio
+async def test_append_tools_are_write_but_not_destructive(env):
+    tools = {t["name"]: t for t in (await _rpc(env.write, "tools/list"))["result"]["tools"]}
+    for name in ("append_target_note", "append_session_note"):
+        hints = tools[name]["annotations"]
+        assert hints["readOnlyHint"] is False
+        assert hints["destructiveHint"] is False
+        assert hints["idempotentHint"] is False
+    # Offered ahead of the replace tools, which say to prefer them.
+    order = list(tools)
+    assert order.index("append_target_note") < order.index("set_target_notes")
+    assert "append_target_note" in tools["set_target_notes"]["description"]
+    assert "append_session_note" in tools["set_session_notes"]["description"]
+
+
+@pytest.mark.asyncio
+async def test_append_rejects_blank_and_overlong_text(env):
+    for bad in ("", "   \n\t ", "x" * 2001):
+        result = await _tool(env.write, "append_target_note",
+                             {"target_id": env.target, "text": bad})
+        assert result["isError"] is True, bad[:10]
+        assert "text" in result["content"][0]["text"]
+
+        result = await _tool(env.write, "append_session_note",
+                             {"target_id": env.target, "date": str(D1), "text": bad})
+        assert result["isError"] is True, bad[:10]
+
+    async with env.Session() as s:
+        assert (await s.get(Target, TID)).notes == "original notes"
+    assert await _session_notes(env) is None
+
+
+@pytest.mark.asyncio
+async def test_append_session_note_on_a_night_with_no_frames_is_a_tool_error(env):
+    """A mistyped date must not leave a note attached to a night that does
+    not exist."""
+    result = await _tool(env.write, "append_session_note",
+                         {"target_id": env.target, "date": "2024-05-12", "text": "wrong night"})
+    assert result["isError"] is True
+    assert "no session" in result["content"][0]["text"].lower()
+    assert await _session_notes(env, date(2024, 5, 12)) is None
+
+    result = await _tool(env.write, "append_session_note",
+                         {"target_id": str(uuid.uuid4()), "date": str(D1), "text": "x"})
+    assert result["isError"] is True
+    assert "target not found" in result["content"][0]["text"].lower()
+
+    result = await _tool(env.write, "append_target_note",
+                         {"target_id": str(uuid.uuid4()), "text": "x"})
+    assert result["isError"] is True
+    assert "target not found" in result["content"][0]["text"].lower()
+
+
+@pytest.mark.asyncio
+async def test_append_stops_at_the_notes_ceiling_and_writes_nothing(env):
+    from app.services.notes_append import NOTES_CEILING
+
+    nearly_full = "x" * (NOTES_CEILING - 20)
+    async with env.Session() as s:
+        (await s.get(Target, TID)).notes = nearly_full
+        await s.commit()
+    await _tool_ok(env.write, "set_session_notes",
+                   {"target_id": env.target, "date": str(D1), "notes": "y" * 20000})
+    for _ in range(2):
+        async with env.Session() as s:
+            await s.execute(text(
+                "UPDATE session_notes SET notes = notes || notes WHERE target_id = :t"
+            ), {"t": TID})
+            await s.commit()
+    assert len(await _session_notes(env)) == 80000
+
+    result = await _tool(env.write, "append_target_note",
+                         {"target_id": env.target, "text": "one too many"})
+    assert result["isError"] is True
+    assert "full" in result["content"][0]["text"].lower()
+    async with env.Session() as s:
+        assert (await s.get(Target, TID)).notes == nearly_full
+
+    result = await _tool(env.write, "append_session_note",
+                         {"target_id": env.target, "date": str(D1), "text": "one too many"})
+    assert result["isError"] is True
+    assert len(await _session_notes(env)) == 80000
+
+
+@pytest.mark.asyncio
+async def test_append_is_recorded_without_the_note_text(env):
+    await _tool_ok(env.write, "append_session_note",
+                   {"target_id": env.target, "date": str(D1), "text": "secret seeing remark"})
+    async with env.Session() as s:
+        row = (await s.execute(text(
+            "SELECT actor, details FROM activity_events "
+            "WHERE event_type = 'mcp_tool_call' ORDER BY id DESC LIMIT 1"
+        ))).one()
+    assert row.actor == "mcp:claude-rw"
+    assert row.details["tool"] == "append_session_note"
+    assert row.details["target_id"] == env.target
+    assert row.details["date"] == str(D1)
+    assert row.details["chars"] == len("secret seeing remark")
+    assert "seeing" not in json.dumps(row.details)
+
+
 @pytest.mark.asyncio
 async def test_start_scan_goes_through_request_scan(env):
     with patch("app.services.scan_state.request_scan",
@@ -594,6 +891,93 @@ async def test_frames_reject_an_unknown_column(env):
 
 
 @pytest.mark.asyncio
+async def test_frames_by_night_sorted_show_the_sort_column(env):
+    """`fields` did not ask for hfr, but the rows are ordered by it, so it is
+    returned: an ordering the model cannot see would read as arbitrary."""
+    out = await _tool_ok(env.read, "list_target_frames", {
+        "target_id": env.target, "date": str(D1), "sort_by": "hfr",
+        "sort_dir": "desc", "fields": ["session_date"],
+    })
+    assert out["total"] == 2
+    assert out["items"] == [
+        {"session_date": str(D1), "hfr": 3.0},
+        {"session_date": str(D1), "hfr": 2.0},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_frames_by_filter_and_metric_range(env):
+    out = await _tool_ok(env.read, "list_target_frames", {
+        "target_id": env.target, "filter": "Ha", "metric": "hfr",
+        "min_value": 3, "fields": ["session_date"],
+    })
+    assert out["total"] == 2
+    assert [f["hfr"] for f in out["items"]] == [3.0, 4.0]  # capture order kept
+
+    out = await _tool_ok(env.read, "list_target_frames",
+                         {"target_id": env.target, "filter": "OIII"})
+    assert out["total"] == 0 and out["items"] == []
+
+
+@pytest.mark.asyncio
+async def test_frames_reject_bad_sort_and_range_arguments(env):
+    result = await _tool(env.read, "list_target_frames",
+                         {"target_id": env.target, "sort_by": "file_path"})
+    assert result["isError"] is True
+    assert "sort_by" in result["content"][0]["text"]
+
+    result = await _tool(env.read, "list_target_frames",
+                         {"target_id": env.target, "min_value": 2})
+    assert result["isError"] is True
+    assert "metric" in result["content"][0]["text"]
+
+    # The shape is right but the calendar has no such day: v1's 400, relayed.
+    result = await _tool(env.read, "list_target_frames",
+                         {"target_id": env.target, "date": "2024-02-31"})
+    assert result["isError"] is True
+    assert "YYYY-MM-DD" in result["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_list_targets_filtered_totals_cover_matching_frames(env):
+    page = await _tool_ok(env.read, "list_targets")
+    assert page["totals_scope"] == "all_frames"
+    assert page["items"][0]["total_frames"] == 3
+
+    page = await _tool_ok(env.read, "list_targets", {"filters": ["Ha"], "date_from": str(D2)})
+    assert page["total"] == 1 and page["totals_scope"] == "matching_frames"
+    assert page["items"][0]["total_frames"] == 1
+    assert page["items"][0]["total_integration_seconds"] == 300.0
+
+    page = await _tool_ok(env.read, "list_targets", {"filters": ["OIII"]})
+    assert page["total"] == 0
+
+    # Average HFR over the three frames is 3.0.
+    page = await _tool_ok(env.read, "list_targets", {"avg_hfr_min": 2.5, "avg_hfr_max": 3.5})
+    assert page["total"] == 1 and page["totals_scope"] == "all_frames"
+    page = await _tool_ok(env.read, "list_targets", {"avg_hfr_max": 2.5, "camera": "ASI2600"})
+    assert page["total"] == 0
+
+
+@pytest.mark.asyncio
+async def test_list_targets_cannot_filter_on_headers_or_custom_columns(env):
+    """Raw FITS headers and custom columns are never returned, so a filter on
+    them would be a way to read them out one yes/no answer at a time."""
+    for name, value in (("fits_key", "OBSERVER"), ("custom_filters", "[]"), ("search", "M")):
+        result = await _tool(env.read, "list_targets", {name: value})
+        assert result["isError"] is True, name
+        assert name in result["content"][0]["text"]
+
+    schema = TOOLS["list_targets"].describe()["inputSchema"]["properties"]
+    assert not any(p.startswith("fits_") or "custom" in p for p in schema)
+
+    result = await _tool(env.read, "list_targets", {"object_types": ["Planet"]})
+    assert result["isError"] is True
+    result = await _tool(env.read, "list_targets", {"catalog": "messier"})
+    assert result["isError"] is True
+
+
+@pytest.mark.asyncio
 async def test_export_nights_and_mosaics(env):
     export = await _tool_ok(env.read, "get_acquisition_export",
                             {"target_id": env.target, "dates": [str(D1)]})
@@ -630,6 +1014,128 @@ async def test_library_stats_passes_the_v1_overview_through(env):
     assert stats["totals"] == {"targets": 1, "frames": 3, "integration_seconds": 900.0, "nights": 2}
     assert stats["cameras"][0]["name"] == "ASI2600"
     assert "site" not in stats
+
+
+@pytest.mark.asyncio
+async def test_list_equipment(env):
+    """Unlike get_library_stats this reads the request session directly, so
+    the seeded frames are what it counts."""
+    usage = {"frame_count": 3, "integration_seconds": 900.0}
+    assert await _tool_ok(env.read, "list_equipment") == {
+        "cameras": [{"name": "ASI2600", "nights": 2, **usage}],
+        "telescopes": [{"name": "Esprit 100", "nights": 2, **usage}],
+        "filters": [{"name": "Ha", **usage}],
+    }
+
+
+@pytest.mark.asyncio
+async def test_rig_stats(env):
+    rigs = (await _tool_ok(env.read, "get_rig_stats"))["items"]
+    # No guiding RMS on the seeded frames and no breakdown asked for: both
+    # are dropped as nulls rather than sent.
+    assert rigs == [{
+        "telescope": "Esprit 100", "camera": "ASI2600", "frames": 3,
+        "integration_seconds": 900.0, "nights": 2,
+        "first_night": str(D1), "last_night": str(D2), "targets": 1,
+        "median_hfr": 3.0, "median_fwhm_arcsec": 1.8, "fwhm_frame_count": 3,
+        "median_eccentricity": 0.4,
+    }]
+
+    detailed = (await _tool_ok(env.read, "get_rig_stats", {
+        "telescope": "Esprit 100", "camera": "ASI2600", "include_filters": True,
+    }))["items"]
+    assert detailed[0]["filters"] == [{
+        "filter": "Ha", "frames": 3, "integration_seconds": 900.0,
+        "median_hfr": 3.0, "median_fwhm_arcsec": 1.8, "median_eccentricity": 0.4,
+    }]
+
+    assert await _tool_ok(env.read, "get_rig_stats", {"camera": "No Such Camera"}) == {"items": []}
+
+    result = await _tool(env.read, "get_rig_stats", {"scope": "Esprit 100"})
+    assert result["isError"] is True
+    assert "scope" in result["content"][0]["text"]
+
+
+@pytest.mark.asyncio
+async def test_rig_stats_descriptions_carry_the_unit_caveats():
+    """A model comparing two rigs reads only the description, so the two
+    things that make the comparison wrong have to be in it."""
+    description = TOOLS["get_rig_stats"].description
+    assert "pixels" in description and "plate scale" in description
+    assert "fwhm_frame_count" in description
+
+
+@pytest.mark.asyncio
+async def test_session_carries_guiding_when_a_guide_log_covers_the_night(env):
+    from app.models.phd2 import Phd2Log, Phd2Session
+
+    args = {"target_id": env.target, "date": str(D1)}
+    assert "guiding" not in await _tool_ok(env.read, "get_session", args)
+
+    # The guide-log tables are not in the fixture's DELETE list (other files
+    # own them), so this one row is removed here; the session goes with it.
+    log_path = "/phd2/test_mcp_guide_log.txt"
+    drop = text("DELETE FROM phd2_logs WHERE file_path = :p")
+    start = datetime(D1.year, D1.month, D1.day, 21, 0, tzinfo=timezone.utc)
+    async with env.Session() as s:
+        await s.execute(drop, {"p": log_path})
+        log = Phd2Log(id=uuid.uuid4(), file_path=log_path)
+        s.add(log)
+        await s.flush()
+        s.add(Phd2Session(
+            log_id=log.id, started_at_local=start.replace(tzinfo=None),
+            started_at_utc=start, session_date=D1, duration_s=3600.0,
+            equipment_profile="rig-a-oag", telescope="Esprit 100", frame_count=1200,
+            rms_ra_arcsec=0.5, rms_dec_arcsec=0.4, rms_total_arcsec=0.64,
+            drop_count=3, dither_count=4, settle_median_s=5.5,
+        ))
+        await s.commit()
+    try:
+        detail = await _tool_ok(env.read, "get_session", args)
+    finally:
+        async with env.Session() as s:
+            await s.execute(drop, {"p": log_path})
+            await s.commit()
+
+    guiding = detail["guiding"]
+    assert guiding["session_count"] == 1 and guiding["frame_count"] == 1200
+    assert guiding["rms_total_arcsec"] == pytest.approx(0.64)
+    assert guiding["drop_count"] == 3 and guiding["dither_count"] == 4
+    assert guiding["settle_median_s"] == 5.5
+    assert "profiles" not in guiding and "rig-a-oag" not in json.dumps(detail)
+
+
+@pytest.mark.asyncio
+async def test_scan_status_carries_counters_and_the_last_scan(env):
+    from contextlib import asynccontextmanager
+
+    redis = AsyncMock()
+    redis.hgetall = AsyncMock(return_value={
+        "state": "complete", "total": "4", "completed": "3", "failed": "1",
+        "new_files": "4", "phd2_found": "2", "phd2_ingested": "2",
+        "completed_at": "1715380600",
+    })
+    redis.exists = AsyncMock(return_value=0)
+    redis.get = AsyncMock(return_value=json.dumps({
+        "completed_at": "2024-05-11T03:00:00Z", "files_ingested": 3,
+        "targets_created": 0, "targets_updated": 1, "duplicates_found": 0,
+        "unresolved_names": 0, "errors": 1,
+    }))
+
+    @asynccontextmanager
+    async def _redis():
+        yield redis
+
+    with patch("app.api.v1.routes.async_redis", _redis):
+        status = await _tool_ok(env.read, "get_scan_status")
+
+    assert status["state"] == "complete" and status["running"] is False
+    assert status["new_files"] == 4 and status["failed"] == 1
+    assert status["phd2_found"] == 2 and status["phd2_ingested"] == 2
+    assert status["last_scan"] == {
+        "completed_at": "2024-05-11T03:00:00Z", "files_ingested": 3,
+        "targets_updated": 1, "duplicates_found": 0, "unresolved_names": 0, "errors": 1,
+    }
 
 
 # ---------------------------------------------------------------------------

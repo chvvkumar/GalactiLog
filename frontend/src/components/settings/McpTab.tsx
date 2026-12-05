@@ -17,23 +17,27 @@ const KEY_PLACEHOLDER = "glg_mcp_...";
 /** Tool names and one-line purposes, transcribed from backend/app/api/mcp/tools.py. */
 const READ_TOOLS: [string, string][] = [
   ["search_targets", "Find a target by name, alias or catalog id"],
-  ["list_targets", "All targets with integration totals"],
+  ["list_targets", "Targets with integration totals, optionally filtered by equipment, filter, dates, type, catalog or quality"],
   ["get_target", "One target: catalog data, totals, average image quality"],
   ["list_target_sessions", "The nights a target was imaged"],
-  ["get_session", "One night: per-filter breakdown, quality, guiding, weather"],
-  ["list_target_frames", "Per-frame measurements, with the columns the model asks for"],
+  ["get_session", "One night: per-filter breakdown, quality, PHD2 guiding, weather"],
+  ["list_target_frames", "Per-frame measurements: chosen columns, one night or filter, sorted or ranged by a metric"],
   ["get_acquisition_export", "AstroBin-style acquisition table"],
   ["list_nights", "The imaging calendar"],
   ["get_library_stats", "Whole-library totals, filters and equipment"],
   ["get_guiding_stats", "Guiding performance per telescope"],
+  ["list_equipment", "Every camera, telescope and filter in the library"],
+  ["get_rig_stats", "Usage and typical image quality per telescope and camera pair"],
   ["list_mosaics", "Mosaic projects and their completion"],
   ["get_mosaic", "One mosaic, panel by panel"],
-  ["get_scan_status", "Whether a library scan is running"],
+  ["get_scan_status", "Whether a library scan is running, and how the last one went"],
 ];
 
 const WRITE_TOOLS: [string, string][] = [
-  ["set_target_notes", "Replace the notes on a target"],
-  ["set_session_notes", "Replace the notes on one night of a target"],
+  ["append_target_note", "Add a dated entry to a target's notes, keeping what is there"],
+  ["append_session_note", "Add a dated entry to one night's notes"],
+  ["set_target_notes", "Replace all the notes on a target"],
+  ["set_session_notes", "Replace all the notes on one night of a target"],
   ["start_scan", "Start a library scan"],
 ];
 

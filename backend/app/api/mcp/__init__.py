@@ -34,6 +34,7 @@ no cookie is ever accepted on this route.
 import json
 import logging
 import os
+from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
@@ -41,7 +42,7 @@ from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.mcp.tools import TOOLS, tools_for
-from app.api.v1.deps import authenticate_bearer
+from app.api.v1.deps import authenticate_bearer, charge_key
 from app.database import get_session
 from app.models import SETTINGS_ROW_ID, UserSettings
 from app.models.api_key import ApiKey
@@ -59,6 +60,12 @@ PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
 METHOD_NOT_FOUND = -32601
 INVALID_PARAMS = -32602
+# From the range JSON-RPC leaves to the server (-32000 to -32099).
+RATE_LIMITED = -32000
+
+# Most messages accepted in one batch. A real client batches a handful at
+# most; the cap bounds how much work a single HTTP request can ask for.
+MAX_BATCH = 20
 
 INSTRUCTIONS = (
     "GalactiLog is one astrophotographer's catalog of their own FITS frames: "
@@ -91,7 +98,15 @@ async def require_mcp_key(
     session: AsyncSession = Depends(get_session),
     _enabled: None = Depends(require_mcp_enabled),
 ) -> ApiKey:
-    return await authenticate_bearer(request, session, SCOPE_MCP)
+    key = await authenticate_bearer(request, session, SCOPE_MCP)
+    # A plain copy, not the ORM row. The row belongs to the request's session,
+    # and a tool that rolls back (or an append that expires what it changed)
+    # leaves ORM attributes unloaded; reading one afterwards, for the activity
+    # record or for the next message of a batch, raises under asyncio. The
+    # four fields below are all anything here reads from a key.
+    return SimpleNamespace(
+        id=key.id, name=key.name, prefix=key.prefix, can_write=key.can_write,
+    )
 
 
 def _result(msg_id, result: dict) -> dict:
@@ -236,12 +251,38 @@ async def mcp_endpoint(
     except ValueError:
         return JSONResponse(_error(None, PARSE_ERROR, "Parse error"), status_code=400)
 
-    # Batches were part of the 2025-03-26 revision only; answering them costs
-    # nothing and keeps a client pinned to that revision working.
+    # Batches were part of the 2025-03-26 revision only; answering them keeps
+    # a client pinned to that revision working.
     if isinstance(payload, list):
         if not payload:
             return JSONResponse(_error(None, INVALID_REQUEST, "Invalid Request"), status_code=400)
-        replies = [r for m in payload if (r := await _handle(m, session, key)) is not None]
+        if len(payload) > MAX_BATCH:
+            # Refused whole, before any of it runs: a half-run batch would
+            # leave the client guessing which of its writes happened.
+            return JSONResponse(
+                _error(None, INVALID_REQUEST, f"Batch too large: at most {MAX_BATCH} messages"),
+                status_code=400,
+            )
+        replies = []
+        tool_calls = 0
+        spent = False
+        for m in payload:
+            is_request = isinstance(m, dict) and isinstance(m.get("method"), str) and "id" in m
+            # The rate limit counts HTTP requests and this one was counted
+            # once on the way in, which pays for the first tool call. Each
+            # further one is charged here, so a batch of N costs N and cannot
+            # be used to get around the limit.
+            if not spent and is_request and m["method"] == "tools/call":
+                tool_calls += 1
+                spent = tool_calls > 1 and await charge_key(key)
+            if spent:
+                # Everything from the call that hit the limit onward is
+                # refused, in order, so the client can tell what did not run.
+                if is_request:
+                    replies.append(_error(m["id"], RATE_LIMITED, "Rate limit exceeded"))
+                continue
+            if (r := await _handle(m, session, key)) is not None:
+                replies.append(r)
         return JSONResponse(replies) if replies else Response(status_code=202)
 
     reply = await _handle(payload, session, key)
