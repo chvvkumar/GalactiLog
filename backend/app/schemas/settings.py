@@ -217,6 +217,12 @@ class ActivitySettingsUpdate(BaseModel):
     app_log_max_rows: int | None = Field(default=None, ge=1000, le=5000000)
 
 
+class McpSettings(BaseModel):
+    """Whether the MCP endpoint at /api/mcp answers at all. Off by default."""
+
+    enabled: bool = False
+
+
 class FilterConfig(BaseModel):
     color: str = "#808080"
     aliases: list[str] = Field(default_factory=list)

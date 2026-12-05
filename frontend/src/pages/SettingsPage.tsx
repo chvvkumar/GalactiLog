@@ -53,6 +53,7 @@ const ActivityLogTab = lazy(() => import("../components/settings/ActivityLogTab"
 const MetricsTab = lazy(() => import("../components/settings/MetricsTab").then(m => ({ default: m.MetricsTab })));
 const AccountTab = lazy(() => import("../components/settings/AccountTab").then(m => ({ default: m.AccountTab })));
 const ApiKeysTab = lazy(() => import("../components/settings/ApiKeysTab").then(m => ({ default: m.ApiKeysTab })));
+const McpTab = lazy(() => import("../components/settings/McpTab").then(m => ({ default: m.McpTab })));
 const ApiDocsTab = lazy(() => import("../components/settings/ApiDocsTab").then(m => ({ default: m.ApiDocsTab })));
 
 const ALL_TABS = [
@@ -69,6 +70,7 @@ const ALL_TABS = [
   { id: "metrics", label: "Metrics", adminOnly: true },
   { id: "api-keys", label: "API Keys", adminOnly: true },
   { id: "api", label: "API", adminOnly: true },
+  { id: "mcp", label: "MCP", adminOnly: true },
 ] as const;
 
 type TabId = (typeof ALL_TABS)[number]["id"];
@@ -136,6 +138,7 @@ export const SettingsPage: Component = () => {
             <li><strong class="text-theme-text-primary">Metrics</strong> (admin): live Prometheus metrics with API, database, job, and process health summaries.</li>
             <li><strong class="text-theme-text-primary">API Keys</strong> (admin): issue and revoke bearer tokens for the public API.</li>
             <li><strong class="text-theme-text-primary">API</strong> (admin): reference for the /api/v1 endpoints, with copy-pasteable examples.</li>
+            <li><strong class="text-theme-text-primary">MCP</strong> (admin): let an AI assistant query the library, with its own on/off switch and keys.</li>
           </ul>
         </HelpPopover>
       </div>
@@ -231,6 +234,11 @@ export const SettingsPage: Component = () => {
         <Show when={activeTab() === "api" && isAdmin()}>
           <div class="tab-fade-in rounded-[var(--radius-md)] bg-theme-surface border border-theme-border p-4">
             <ApiDocsTab />
+          </div>
+        </Show>
+        <Show when={activeTab() === "mcp" && isAdmin()}>
+          <div class="tab-fade-in rounded-[var(--radius-md)] bg-theme-surface border border-theme-border p-4">
+            <McpTab />
           </div>
         </Show>
       </Suspense>

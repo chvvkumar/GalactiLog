@@ -9,7 +9,7 @@ from .base import Base
 
 
 class ApiKey(Base):
-    """A bearer credential for the public API.
+    """A bearer credential for the public API or the MCP endpoint.
 
     Only the sha256 hexdigest of the raw key is stored; the raw value is shown
     once at creation and is unrecoverable afterwards. ``prefix`` holds the
@@ -27,6 +27,9 @@ class ApiKey(Base):
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     key_hash: Mapped[str] = mapped_column(String(64), unique=True, nullable=False)
     prefix: Mapped[str] = mapped_column(String(12), nullable=False)
+    # Which surface the key authenticates: "api" (/api/v1) or "mcp" (/api/mcp).
+    # A key works on exactly one of them.
+    scope: Mapped[str] = mapped_column(String(10), default="api", server_default="api", nullable=False)
     can_write: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     last_used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
