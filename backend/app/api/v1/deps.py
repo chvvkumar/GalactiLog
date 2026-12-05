@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import async_redis, client_ip_from_request
 from app.database import get_session
 from app.models.api_key import ApiKey
-from app.services.api_keys import verify_api_key
+from app.services.api_keys import SCOPE_API, verify_api_key
 
 logger = logging.getLogger(__name__)
 
@@ -67,11 +67,15 @@ async def _is_spent(name: str, limit: int) -> bool:
     return current is not None and int(current) > limit
 
 
-async def require_read_key(
-    request: Request,
-    session: AsyncSession = Depends(get_session),
+async def authenticate_bearer(
+    request: Request, session: AsyncSession, scope: str,
 ) -> ApiKey:
-    """Resolve the Authorization: Bearer key, or 401."""
+    """Resolve the Authorization: Bearer key for one surface, or raise.
+
+    Shared by /api/v1 (scope "api") and /api/mcp (scope "mcp") so both get the
+    same header parsing, bad-key throttling and per-key rate limit. A key
+    issued for the other surface is indistinguishable from an unknown one.
+    """
     scheme, _, raw = (request.headers.get("authorization") or "").partition(" ")
     raw = raw.strip()
     if scheme.lower() != "bearer" or not raw:
@@ -94,7 +98,7 @@ async def require_read_key(
             headers=_BEARER_CHALLENGE,
         )
 
-    key = await verify_api_key(session, raw)
+    key = await verify_api_key(session, raw, scope)
     if key is None:
         await _count_hit(f"badkey:{ip}", BAD_KEY_LIMIT)
         raise HTTPException(
@@ -108,6 +112,25 @@ async def require_read_key(
 
     request.state.api_key = key
     return key
+
+
+async def charge_key(key: ApiKey) -> bool:
+    """Count one more request against a key that is already authenticated.
+
+    For a surface where one HTTP request can carry several units of work (an
+    MCP batch): authenticate_bearer charged the request once, and each further
+    unit is charged here so the batch costs what the same calls would have
+    cost sent one by one. True once the key's budget is spent.
+    """
+    return await _count_hit(str(key.id), RATE_LIMIT)
+
+
+async def require_read_key(
+    request: Request,
+    session: AsyncSession = Depends(get_session),
+) -> ApiKey:
+    """Resolve the Authorization: Bearer key, or 401."""
+    return await authenticate_bearer(request, session, SCOPE_API)
 
 
 async def require_write_key(key: ApiKey = Depends(require_read_key)) -> ApiKey:

@@ -48,12 +48,20 @@ const SECTIONS: Section[] = [
       {
         method: "GET",
         path: "/targets",
-        desc: "Lists targets with their cumulative totals, one page at a time. No per-session detail: use /targets/{id}/sessions for that.",
+        desc: "Lists targets with their cumulative totals, one page at a time. No per-session detail: use /targets/{id}/sessions for that. Optional filters narrow the list; they combine with AND.",
         params: [
           ["page", "Page number, 1 or greater. Defaults to 1."],
           ["page_size", "Targets per page, 1 to 200. Defaults to 50.", "200"],
           ["sort_by", "integration, lastSession, name, or equipment. Defaults to integration.", "integration"],
           ["sort_dir", "asc or desc. Defaults to desc."],
+          ["camera", "Only frames from this camera. Canonical name or alias; an unknown name matches nothing."],
+          ["telescope", "Only frames from this telescope. Canonical name or alias; an unknown name matches nothing."],
+          ["filters", "Only frames through any of these filters, comma-separated."],
+          ["date_from", "Only nights on or after this date, YYYY-MM-DD."],
+          ["date_to", "Only nights on or before this date, YYYY-MM-DD."],
+          ["object_type", "Only targets of these types, comma-separated: Emission Nebula, Reflection Nebula, Dark Nebula, Planetary Nebula, Supernova Remnant, Galaxy, Open Cluster, Globular Cluster, Star. Anything else returns 400."],
+          ["catalog", "Only targets in this catalog: abell, arp, caldwell, or herschel400. Anything else returns 400."],
+          ["hfr_min, hfr_max", "Only targets whose average HFR (pixels) is in this range. The same pair exists for fwhm (arcsec), eccentricity, stars, guiding_rms (arcsec) and airmass. Each compares the target's average over its matching frames."],
         ],
         example: `{
   "items": [
@@ -75,8 +83,13 @@ const SECTIONS: Section[] = [
   ],
   "page": 1,
   "page_size": 50,
-  "total": 137
-}`,
+  "total": 137,
+  "totals_scope": "all_frames"
+}
+
+totals_scope is "matching_frames" when camera, telescope, filters or a date
+narrowed the frames: every total, filter_totals, equipment and first/last
+night on each target then covers only the frames that matched.`,
       },
       {
         method: "GET",
@@ -177,16 +190,40 @@ const SECTIONS: Section[] = [
   "median_ambient_temp": 7.4,
   "median_humidity": 68.0,
   "median_cloud_cover": 0.0,
-  "notes": "Thin cloud after 03:10, last 8 subs rejected."
-}`,
+  "notes": "Thin cloud after 03:10, last 8 subs rejected.",
+  "guiding": {
+    "session_count": 2,
+    "gated_session_count": 0,
+    "frame_count": 14210,
+    "rms_total_arcsec": 0.58,
+    "rms_ra_arcsec": 0.43,
+    "rms_dec_arcsec": 0.39,
+    "drop_count": 3,
+    "max_drop_run": 2,
+    "unguided_seconds": 6.0,
+    "dither_count": 31,
+    "settle_failed_count": 1,
+    "settle_median_s": 5.5,
+    "cal_issues": []
+  }
+}
+
+guiding is the PHD2 rollup for that night and telescope, or null when no
+guide log is attributed to it. Its frame_count counts guide-camera exposures.`,
       },
       {
         method: "GET",
         path: "/targets/{id}/frames",
-        desc: "Every LIGHT frame for the target in capture order, with its per-frame measurements. File paths and raw FITS headers are never included.",
+        desc: "The target's LIGHT frames with their per-frame measurements, in capture order unless sorted. Can be narrowed to one night, one filter, or a range of one metric; total counts the frames that matched. filter is always the canonical filter name. File paths and raw FITS headers are never included.",
         params: [
           ["page", "Page number, 1 or greater. Defaults to 1."],
           ["page_size", "Frames per page, 1 to 1000. Defaults to 200.", "200"],
+          ["date", "Only this imaging night, YYYY-MM-DD."],
+          ["filter", "Only this filter. Canonical name or alias."],
+          ["sort_by", "capture_time, hfr, fwhm_arcsec, eccentricity, star_count, guiding_rms_arcsec, airmass, adu_mean, or altitude_deg. Defaults to capture_time. Frames with no value sort last."],
+          ["sort_dir", "asc or desc. Defaults to asc."],
+          ["metric", "The metric min_value and max_value apply to: any sort_by value except capture_time."],
+          ["min_value, max_value", "Inclusive range on metric. Frames with no value for it are left out. Sending either without metric returns 400."],
         ],
         example: `{
   "items": [
@@ -377,6 +414,59 @@ Content-Type: image/jpeg
       },
       {
         method: "GET",
+        path: "/equipment",
+        desc: "Every camera, telescope and filter in the library by canonical name, busiest first. Counts LIGHT frames that name both a telescope and a camera, so they can be lower than the /stats equipment counts.",
+        example: `{
+  "cameras": [
+    { "name": "ZWO ASI2600MM Pro", "frame_count": 8450, "integration_seconds": 2015725.0, "nights": 96 }
+  ],
+  "telescopes": [
+    { "name": "Askar 107PHQ", "frame_count": 7582, "integration_seconds": 1741265.0, "nights": 88 }
+  ],
+  "filters": [
+    { "name": "Ha", "frame_count": 4120, "integration_seconds": 1607960.0 }
+  ]
+}`,
+      },
+      {
+        method: "GET",
+        path: "/rigs",
+        desc: "Usage and typical image quality for each telescope and camera pair, busiest first, at most 50. Returns a bare array. median_hfr is in pixels, so it only compares between rigs with the same plate scale; FWHM is measured on fwhm_frame_count frames, which can be fewer than frames.",
+        params: [
+          ["telescope", "Only rigs with this telescope. Canonical name or alias; an unknown name returns an empty array."],
+          ["camera", "Only rigs with this camera. Canonical name or alias."],
+          ["include_filters", "true to add a per-filter breakdown to each rig. Defaults to false, and filters is then null.", "true"],
+        ],
+        example: `[
+  {
+    "telescope": "Askar 107PHQ",
+    "camera": "ZWO ASI2600MM Pro",
+    "frames": 7582,
+    "integration_seconds": 1741265.0,
+    "nights": 88,
+    "first_night": "2024-03-02",
+    "last_night": "2025-10-09",
+    "targets": 31,
+    "median_hfr": 2.15,
+    "median_fwhm_arcsec": 2.4,
+    "fwhm_frame_count": 6120,
+    "median_eccentricity": 0.41,
+    "median_guiding_rms_arcsec": 0.61,
+    "filters": [
+      {
+        "filter": "Ha",
+        "frames": 2410,
+        "integration_seconds": 867600.0,
+        "median_hfr": 2.19,
+        "median_fwhm_arcsec": 2.44,
+        "median_eccentricity": 0.42
+      }
+    ]
+  }
+]`,
+      },
+      {
+        method: "GET",
         path: "/mosaics",
         desc: "Lists detected mosaics: sets of targets whose panels form one larger frame. Returns a bare array.",
         example: `[
@@ -434,9 +524,33 @@ Content-Type: image/jpeg
   "total": 11482,
   "completed": 8213,
   "failed": 2,
+  "cancelled": 0,
+  "new_files": 8190,
+  "changed_files": 23,
+  "removed": 0,
+  "skipped_calibration": 412,
+  "csv_enriched": 7954,
+  "phd2_state": "idle",
+  "phd2_found": 0,
+  "phd2_checked": 0,
+  "phd2_ingested": 0,
+  "phd2_failed": 0,
   "percent": 71.5,
-  "message": "Ingesting frames"
-}`,
+  "message": "Ingesting frames",
+  "last_scan": {
+    "completed_at": "2025-10-04T03:12:48Z",
+    "files_ingested": 212,
+    "targets_updated": 2,
+    "duplicates_found": 0,
+    "unresolved_names": 1,
+    "errors": 0
+  }
+}
+
+last_scan summarises the most recent scan that ingested files, and is kept
+after the live state above expires. It can be older than completed_at: a
+scan that found nothing new does not replace it. null if no scan has
+ingested files yet.`,
       },
     ],
   },
@@ -478,6 +592,33 @@ Response:
 
 Response:
 { "ok": true }`,
+      },
+      {
+        method: "POST",
+        path: "/targets/{id}/notes/append",
+        desc: "Adds an entry to the end of the target's notes without touching what is there. The entry is stored with today's UTC date and the key's name in front of it. Returns the new total length, never the notes. 409 once the notes would pass 50,000 characters.",
+        params: [["text", "The text to add, 1 to 2000 characters after trimming."]],
+        body: `{"text": "OIII still thin after 40 hours."}`,
+        example: `Request body:
+{ "text": "OIII still thin after 40 hours." }
+
+Response:
+{ "status": "ok", "notes_length": 84 }
+
+Stored as:
+[2025-10-04 via API key "Observatory dashboard"] OIII still thin after 40 hours.`,
+      },
+      {
+        method: "POST",
+        path: "/targets/{id}/sessions/{date}/notes/append",
+        desc: "The same for one imaging night of that target. 404 if the target has no frames on that night; a malformed date returns 400.",
+        params: [["text", "The text to add, 1 to 2000 characters after trimming."]],
+        body: `{"text": "Meridian flip at 01:42."}`,
+        example: `Request body:
+{ "text": "Meridian flip at 01:42." }
+
+Response:
+{ "status": "ok", "notes_length": 43 }`,
       },
       {
         method: "PUT",

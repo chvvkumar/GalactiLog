@@ -17,6 +17,7 @@ than on the sub-app is what leaves the sub-app's own /docs and /openapi.json
 reachable without a key.
 """
 
+import datetime as dt
 import logging
 import uuid
 from pathlib import Path
@@ -25,7 +26,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import FileResponse
 from fastapi.security import HTTPBearer
 from pydantic import BaseModel
-from sqlalchemy import distinct, func, select
+from sqlalchemy import distinct, func, literal, null, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.responses import Response
 
@@ -40,7 +41,11 @@ from app.schemas.target import NotesUpdate
 from app.schemas import v1 as s
 from app.services import target_aggregation
 from app.services.mosaic_stats import list_mosaic_summaries
+from app.services.normalization import (
+    expand_canonical, load_alias_maps, normalize_equipment, normalize_filter,
+)
 from app.services.path_safety import resolve_relative_under
+from app.services.target_helpers import SIMBAD_CATEGORY_MAP
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +79,55 @@ _NO_FILTERS = dict(
     # can never fetch, and short-change the page it did ask for.
     resolved_only=True,
 )
+
+# The only _NO_FILTERS keys a v1 caller may set. Everything else stays pinned,
+# and that is a security boundary, not tidiness: fits_key/fits_op/fits_val and
+# custom_filters test values this API never returns (raw FITS headers, custom
+# columns), so exposing them would let a key read those out one yes/no answer
+# at a time. search and target_id have their own routes.
+_PUBLIC_FILTERS = frozenset({
+    "camera", "telescope", "filters", "date_from", "date_to", "object_type",
+    "catalog", "hfr_min", "hfr_max", "fwhm_min", "fwhm_max",
+    "eccentricity_min", "eccentricity_max", "stars_min", "stars_max",
+    "guiding_rms_min", "guiding_rms_max", "airmass_min", "airmass_max",
+})
+# Of those, the ones that narrow which frames are counted. The rest (object
+# type, catalog, metric ranges) only choose targets and leave a chosen
+# target's totals whole.
+_FRAME_FILTERS = frozenset({"camera", "telescope", "filters", "date_from", "date_to"})
+
+# Category names the object_type filter accepts. Only categories backed by a
+# SIMBAD code: the listing service builds an empty SQL group, and so a 500,
+# for a category with none ("Planet", a typo), so those are refused here.
+TARGET_OBJECT_TYPES = tuple(dict.fromkeys(SIMBAD_CATEGORY_MAP.values()))
+
+# The catalog_name values the catalog matchers write to
+# target_catalog_memberships (services/caldwell.py, herschel400.py, arp.py,
+# abell.py). Anything else could only ever match nothing.
+TARGET_CATALOGS = ("abell", "arp", "caldwell", "herschel400")
+
+_NIGHT = r"^\d{4}-\d{2}-\d{2}$"
+
+
+def _listing_filters(**public) -> dict:
+    """_NO_FILTERS with the caller's filters laid over the public keys only."""
+    pinned = set(public) - _PUBLIC_FILTERS
+    if pinned:
+        raise RuntimeError(f"Not a public target filter: {sorted(pinned)}")
+    return {**_NO_FILTERS, **public}
+
+
+def _parse_night(value: str, name: str) -> dt.date:
+    """A YYYY-MM-DD night as a date; 400 for one the calendar does not have.
+
+    The Query pattern only checks the shape, and it is not applied at all
+    when a handler is called as a plain function (the MCP tools do), so
+    "2024-02-31" and friends are caught here rather than surfacing as a 500.
+    """
+    try:
+        return dt.datetime.strptime(value, "%Y-%m-%d").date()
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail=f"{name} must be YYYY-MM-DD")
 
 
 async def _general_settings(session: AsyncSession) -> dict:
@@ -122,13 +176,99 @@ async def list_targets(
     page_size: int = Query(50, ge=1, le=200),
     sort_by: str = Query("integration", pattern="^(integration|lastSession|name|equipment)$"),
     sort_dir: str = Query("desc", pattern="^(asc|desc)$"),
+    camera: str | None = Query(None, description="Camera name, as listed by /stats."),
+    telescope: str | None = Query(None, description="Telescope name, as listed by /stats."),
+    filters: str | None = Query(
+        None, description="Comma-separated filter names; frames in any of them match.",
+    ),
+    date_from: str | None = Query(None, pattern=_NIGHT, description="First night, YYYY-MM-DD, inclusive."),
+    date_to: str | None = Query(None, pattern=_NIGHT, description="Last night, YYYY-MM-DD, inclusive."),
+    object_type: str | None = Query(
+        None, description="Comma-separated categories, any of: " + ", ".join(TARGET_OBJECT_TYPES) + ".",
+    ),
+    catalog: str | None = Query(None, description="One of: " + ", ".join(TARGET_CATALOGS) + "."),
+    hfr_min: float | None = Query(None, description="Average HFR, pixels."),
+    hfr_max: float | None = Query(None),
+    fwhm_min: float | None = Query(None, description="Average FWHM, arcseconds."),
+    fwhm_max: float | None = Query(None),
+    eccentricity_min: float | None = Query(None),
+    eccentricity_max: float | None = Query(None),
+    stars_min: float | None = Query(None, description="Average detected stars per frame."),
+    stars_max: float | None = Query(None),
+    guiding_rms_min: float | None = Query(None, description="Average guiding RMS, arcseconds."),
+    guiding_rms_max: float | None = Query(None),
+    airmass_min: float | None = Query(None),
+    airmass_max: float | None = Query(None),
     session: AsyncSession = Depends(get_session),
 ):
     """Targets with cumulative totals. No per-session arrays - see
-    GET /targets/{id}/sessions for those."""
+    GET /targets/{id}/sessions for those.
+
+    Every filter is optional and they combine with AND. camera, telescope,
+    filters and the date range pick frames: a target is listed if it has at
+    least one matching frame, and its totals (integration, frames,
+    filter_totals, equipment, first/last night) then describe the matching
+    frames only, not the whole target. The page says which it is in
+    `totals_scope`, because the field names are the same either way.
+    object_type and catalog pick targets and leave their totals whole.
+
+    The *_min / *_max ranges are inclusive and compare each target's AVERAGE
+    over its matching frames, so they find targets, not frames; a target with
+    no measurement for the metric is dropped. HFR is in pixels, FWHM and
+    guiding RMS in arcseconds.
+
+    A camera, telescope or filter name nobody used matches nothing rather
+    than failing: names are free text from FITS headers, so there is no list
+    to validate against. /stats lists the ones in use.
+    """
+    filter_map, cam_map, tel_map = await load_alias_maps(session)
+    supplied: dict = {}
+
+    # Names are folded to their canonical form before the service expands
+    # them back out to every alias, so an alias selects the same frames as
+    # the name it stands for.
+    if camera:
+        supplied["camera"] = normalize_equipment(camera.strip(), cam_map)
+    if telescope:
+        supplied["telescope"] = normalize_equipment(telescope.strip(), tel_map)
+    if filters:
+        names = [f.strip() for f in filters.split(",") if f.strip()]
+        if names:
+            supplied["filters"] = ",".join(normalize_filter(f, filter_map) for f in names)
+    if date_from:
+        supplied["date_from"] = _parse_night(date_from, "date_from").isoformat()
+    if date_to:
+        supplied["date_to"] = _parse_night(date_to, "date_to").isoformat()
+    if object_type:
+        types = [t.strip() for t in object_type.split(",")]
+        unknown = [t for t in types if t not in TARGET_OBJECT_TYPES]
+        if unknown:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown object_type {unknown[0]!r}. Allowed: " + ", ".join(TARGET_OBJECT_TYPES),
+            )
+        supplied["object_type"] = ",".join(types)
+    if catalog:
+        if catalog not in TARGET_CATALOGS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Unknown catalog {catalog!r}. Allowed: " + ", ".join(TARGET_CATALOGS),
+            )
+        supplied["catalog"] = catalog
+    for name, value in (
+        ("hfr_min", hfr_min), ("hfr_max", hfr_max),
+        ("fwhm_min", fwhm_min), ("fwhm_max", fwhm_max),
+        ("eccentricity_min", eccentricity_min), ("eccentricity_max", eccentricity_max),
+        ("stars_min", stars_min), ("stars_max", stars_max),
+        ("guiding_rms_min", guiding_rms_min), ("guiding_rms_max", guiding_rms_max),
+        ("airmass_min", airmass_min), ("airmass_max", airmass_max),
+    ):
+        if value is not None:
+            supplied[name] = value
+
     agg = await target_aggregation.list_targets_aggregated(
         session=session, sort_by=sort_by, sort_dir=sort_dir,
-        page=page, page_size=page_size, **_NO_FILTERS,
+        page=page, page_size=page_size, **_listing_filters(**supplied),
     )
 
     rows = agg.targets
@@ -173,6 +313,7 @@ async def list_targets(
 
     return s.TargetPage(
         items=items, page=agg.page, page_size=agg.page_size, total=agg.total_count,
+        totals_scope="matching_frames" if _FRAME_FILTERS & set(supplied) else "all_frames",
     )
 
 
@@ -281,7 +422,33 @@ async def get_target_session(
         median_ambient_temp=d.median_ambient_temp,
         median_humidity=d.median_humidity,
         median_cloud_cover=d.median_cloud_cover,
+        guiding=_session_guiding(d.phd2),
         notes=d.notes,
+    )
+
+
+def _session_guiding(g) -> s.SessionGuiding | None:
+    """The night's PHD2 rollup, field by field.
+
+    Spelled out rather than dumped across so a field added to the internal
+    summary (it already carries the PHD2 profile names) stays internal.
+    """
+    if g is None:
+        return None
+    return s.SessionGuiding(
+        session_count=g.session_count,
+        gated_session_count=g.gated_session_count,
+        frame_count=g.frame_count,
+        rms_total_arcsec=g.rms_total_arcsec,
+        rms_ra_arcsec=g.rms_ra_arcsec,
+        rms_dec_arcsec=g.rms_dec_arcsec,
+        drop_count=g.drop_count,
+        max_drop_run=g.max_drop_run,
+        unguided_seconds=g.unguided_seconds,
+        dither_count=g.dither_count,
+        settle_failed_count=g.settle_failed_count,
+        settle_median_s=g.settle_median_s,
+        cal_issues=g.cal_issues,
     )
 
 
@@ -297,21 +464,119 @@ _FRAME_COLS = (
     Image.cloud_cover,
 )
 
+# Public name -> column for sort_by and metric. A fixed map: the caller's
+# string only ever picks one of these columns and never reaches the SQL text.
+# Keyed by the Frame field names, so what a client sorts by is what it reads.
+FRAME_SORT_COLUMNS = {
+    "capture_time": Image.capture_date,
+    "hfr": Image.median_hfr,
+    "fwhm_arcsec": Image.fwhm,
+    "eccentricity": Image.eccentricity,
+    "star_count": Image.detected_stars,
+    "guiding_rms_arcsec": Image.guiding_rms_arcsec,
+    "airmass": Image.airmass,
+    "adu_mean": Image.adu_mean,
+    "altitude_deg": Image.altitude_deg,
+}
+FRAME_METRICS = tuple(k for k in FRAME_SORT_COLUMNS if k != "capture_time")
+
+
+def _frame_selection(
+    target_id: uuid.UUID,
+    *,
+    night: dt.date | None,
+    filter_names: list[str] | None,
+    sort_by: str,
+    sort_dir: str,
+    metric: str | None,
+    min_value: float | None,
+    max_value: float | None,
+) -> tuple[list, list]:
+    """The WHERE and ORDER BY of the frames route, as (conditions, ordering).
+
+    Unknown names are a 400 here, not only in the Query patterns, because the
+    MCP tools call the handler as a plain function and skip those.
+    """
+    sort_col = FRAME_SORT_COLUMNS.get(sort_by)
+    if sort_col is None:
+        raise HTTPException(
+            status_code=400, detail="sort_by must be one of: " + ", ".join(FRAME_SORT_COLUMNS),
+        )
+    if sort_dir not in ("asc", "desc"):
+        raise HTTPException(status_code=400, detail="sort_dir must be asc or desc")
+    if metric is None and (min_value is not None or max_value is not None):
+        raise HTTPException(status_code=400, detail="min_value and max_value need metric")
+    if metric is not None and metric not in FRAME_METRICS:
+        raise HTTPException(
+            status_code=400, detail="metric must be one of: " + ", ".join(FRAME_METRICS),
+        )
+
+    where = [Image.resolved_target_id == target_id, Image.image_type == "LIGHT"]
+    if night is not None:
+        where.append(Image.session_date == night)
+    if filter_names is not None:
+        where.append(Image.filter_used.in_(filter_names))
+    if metric is not None:
+        # A comparison is never true for NULL, so a range also drops the
+        # frames that have no measurement for the metric.
+        metric_col = FRAME_SORT_COLUMNS[metric]
+        if min_value is not None:
+            where.append(metric_col >= min_value)
+        if max_value is not None:
+            where.append(metric_col <= max_value)
+
+    # NULLS LAST in both directions: Postgres would otherwise lead a DESC
+    # sort with the frames that have no value. Capture time then id breaks
+    # ties so a page boundary never repeats or skips a frame.
+    ordered = sort_col.desc() if sort_dir == "desc" else sort_col.asc()
+    order = [ordered.nullslast()]
+    if sort_by != "capture_time":
+        order.append(Image.capture_date.asc().nullslast())
+    order.append(Image.id)
+    return where, order
+
 
 @router.get("/targets/{target_id}/frames", response_model=s.FramePage)
 async def list_target_frames(
     target_id: uuid.UUID,
     page: int = Query(1, ge=1),
     page_size: int = Query(200, ge=1, le=1000),
+    date: str | None = Query(None, pattern=_NIGHT, description="Only this session night, YYYY-MM-DD."),
+    filter: str | None = Query(
+        None, min_length=1, description="Only this filter. An alias selects the filter it stands for.",
+    ),
+    sort_by: str = Query("capture_time", pattern="^(" + "|".join(FRAME_SORT_COLUMNS) + ")$"),
+    sort_dir: str = Query("asc", pattern="^(asc|desc)$"),
+    metric: str | None = Query(
+        None, pattern="^(" + "|".join(FRAME_METRICS) + ")$",
+        description="The measurement min_value / max_value apply to.",
+    ),
+    min_value: float | None = Query(None, description="Inclusive lower bound on `metric`."),
+    max_value: float | None = Query(None, description="Inclusive upper bound on `metric`."),
     session: AsyncSession = Depends(get_session),
 ):
-    """Every LIGHT frame for the target in capture order.
+    """A target's LIGHT frames, in capture order unless sorted otherwise.
+
+    Optionally narrowed to one night, one filter, and a range on one metric;
+    `total` counts the frames left after narrowing. Frames with no value for
+    the sort column come last in either direction, and a metric range leaves
+    them out altogether. `filter` in each row is the canonical filter name.
 
     Columns are projected explicitly (never `select(Image)`) so the raw_headers
     JSONB and file_path never leave the database for this route.
     """
     await _require_target(session, target_id)
-    where = (Image.resolved_target_id == target_id, Image.image_type == "LIGHT")
+    filter_map, _, _ = await load_alias_maps(session)
+    where, order = _frame_selection(
+        target_id,
+        night=_parse_night(date, "date") if date is not None else None,
+        # Folded to canonical first, so asking by alias and asking by name
+        # return the same frames, labelled the same way.
+        filter_names=expand_canonical(normalize_filter(filter, filter_map), filter_map)
+        if filter is not None else None,
+        sort_by=sort_by, sort_dir=sort_dir,
+        metric=metric, min_value=min_value, max_value=max_value,
+    )
 
     total = await session.scalar(
         select(func.count(Image.id)).where(*where)
@@ -319,7 +584,7 @@ async def list_target_frames(
     rows = (await session.execute(
         select(*_FRAME_COLS)
         .where(*where)
-        .order_by(Image.capture_date.asc().nullslast(), Image.id)
+        .order_by(*order)
         .offset((page - 1) * page_size)
         .limit(page_size)
     )).all()
@@ -331,7 +596,7 @@ async def list_target_frames(
                 id=str(r.id),
                 capture_time=r.capture_date.isoformat() if r.capture_date else None,
                 session_date=str(r.session_date) if r.session_date else None,
-                filter=r.filter_used,
+                filter=normalize_filter(r.filter_used, filter_map),
                 exposure_seconds=r.exposure_time,
                 telescope=r.telescope,
                 camera=r.camera,
@@ -583,6 +848,196 @@ async def guiding(session: AsyncSession = Depends(get_session)):
     )
 
 
+# --- Equipment -------------------------------------------------------------
+# Queried directly on the request session rather than read out of the cached
+# /stats response: that handler fans out over the application's own engine on
+# a cache miss and serves from Redis otherwise, so neither its cost nor its
+# freshness is this route's to control.
+
+_RIG_LIMIT = 50
+
+
+def _rounded(value) -> float | None:
+    return round(float(value), 2) if value is not None else None
+
+
+async def _rig_frames(
+    session: AsyncSession, telescope: str | None = None, camera: str | None = None,
+):
+    """LIGHT frames naming both a telescope and a camera, as a subquery whose
+    telescope, camera and filter columns are already canonical names.
+
+    The alias map is applied per frame here and the callers group on the
+    result, so several raw spellings of one rig aggregate as one group and a
+    median is one percentile over all of its frames, not a blend of the
+    medians of each spelling. Zeros are nulled like the internal stats do: a
+    metric of 0 means "not measured" and would drag a median down.
+    """
+    from app.services.equipment_aliases import _norm_case
+    from app.services.normalization import (
+        expand_canonical, load_alias_maps, normalize_equipment,
+    )
+
+    filter_map, cam_map, tel_map = await load_alias_maps(session)
+    where = [
+        Image.image_type == "LIGHT",
+        Image.telescope.isnot(None),
+        Image.camera.isnot(None),
+    ]
+    # A raw spelling and the canonical name both select the whole rig: fold
+    # to canonical, then match every spelling stored under it.
+    if telescope is not None:
+        canonical = normalize_equipment(telescope, tel_map)
+        where.append(Image.telescope.in_(expand_canonical(canonical, tel_map)))
+    if camera is not None:
+        canonical = normalize_equipment(camera, cam_map)
+        where.append(Image.camera.in_(expand_canonical(canonical, cam_map)))
+
+    return (
+        select(
+            _norm_case(Image.telescope, tel_map).label("telescope"),
+            _norm_case(Image.camera, cam_map).label("camera"),
+            _norm_case(Image.filter_used, filter_map).label("filter"),
+            Image.exposure_time.label("exposure"),
+            Image.session_date.label("night"),
+            Image.resolved_target_id.label("target_id"),
+            func.nullif(Image.median_hfr, 0).label("hfr"),
+            # Already arcseconds at rest; never plate-scaled.
+            func.nullif(Image.fwhm, 0).label("fwhm"),
+            func.nullif(Image.eccentricity, 0).label("ecc"),
+            func.nullif(Image.guiding_rms_arcsec, 0).label("guide"),
+        )
+        .where(*where)
+        .subquery()
+    )
+
+
+@router.get("/equipment", response_model=s.EquipmentList)
+async def list_equipment(session: AsyncSession = Depends(get_session)):
+    """Cameras, telescopes and filters by canonical name, with usage.
+
+    LIGHT frames only, and only frames that name both a telescope and a
+    camera, so these names are exactly the ones GET /rigs accepts.
+    """
+    f = await _rig_frames(session)
+    # One scan, three groupings. Telescope and camera are never null in the
+    # subquery, so whichever name column a row carries says which grouping it
+    # belongs to; the row carrying none is the frames with no filter.
+    rows = (await session.execute(
+        select(
+            f.c.camera, f.c.telescope, f.c.filter,
+            func.count().label("frames"),
+            func.coalesce(func.sum(f.c.exposure), 0).label("seconds"),
+            func.count(distinct(f.c.night)).label("nights"),
+        ).group_by(func.grouping_sets(
+            tuple_(f.c.camera), tuple_(f.c.telescope), tuple_(f.c.filter),
+        ))
+    )).all()
+
+    out = s.EquipmentList()
+    busiest_first = sorted(
+        rows, key=lambda r: (-r.frames, r.camera or r.telescope or r.filter or ""),
+    )
+    for r in busiest_first:
+        usage = dict(frame_count=r.frames, integration_seconds=float(r.seconds))
+        if r.camera is not None:
+            out.cameras.append(s.EquipmentNights(name=r.camera, nights=r.nights, **usage))
+        elif r.telescope is not None:
+            out.telescopes.append(s.EquipmentNights(name=r.telescope, nights=r.nights, **usage))
+        elif r.filter is not None:
+            out.filters.append(s.EquipmentCount(name=r.filter, **usage))
+    return out
+
+
+@router.get("/rigs", response_model=list[s.RigStats])
+async def list_rigs(
+    telescope: str | None = Query(None, description="Only rigs with this telescope. A raw or a canonical name."),
+    camera: str | None = Query(None, description="Only rigs with this camera. A raw or a canonical name."),
+    include_filters: bool = Query(False, description="Add a per-filter breakdown to each rig."),
+    session: AsyncSession = Depends(get_session),
+):
+    """Usage and image-quality medians per telescope + camera pair.
+
+    LIGHT frames that name both. median_hfr is in pixels, so it only compares
+    rigs that share a plate scale; median_fwhm_arcsec rests on the
+    fwhm_frame_count frames that carry a FWHM. Busiest rigs first, at most 50.
+    An unknown telescope or camera name gives an empty list.
+    """
+    f = await _rig_frames(session, telescope, camera)
+
+    def _median(col):
+        return func.percentile_cont(0.5).within_group(col)
+
+    if include_filters:
+        # Rig totals and their per-filter rows from one scan. GROUPING() is 1
+        # on a total row, which is what tells it from the per-filter row of
+        # the frames that have no filter (both carry a null filter).
+        filter_col, is_total = f.c.filter, func.grouping(f.c.filter)
+        grouping = [func.grouping_sets(
+            tuple_(f.c.telescope, f.c.camera),
+            tuple_(f.c.telescope, f.c.camera, f.c.filter),
+        )]
+    else:
+        filter_col, is_total = null(), literal(1)
+        grouping = [f.c.telescope, f.c.camera]
+
+    rows = (await session.execute(
+        select(
+            f.c.telescope, f.c.camera,
+            filter_col.label("filter"),
+            is_total.label("is_total"),
+            func.count().label("frames"),
+            func.coalesce(func.sum(f.c.exposure), 0).label("seconds"),
+            func.count(distinct(f.c.night)).label("nights"),
+            func.min(f.c.night).label("first_night"),
+            func.max(f.c.night).label("last_night"),
+            func.count(distinct(f.c.target_id)).label("targets"),
+            _median(f.c.hfr).label("med_hfr"),
+            _median(f.c.fwhm).label("med_fwhm"),
+            func.count(f.c.fwhm).label("fwhm_n"),
+            _median(f.c.ecc).label("med_ecc"),
+            _median(f.c.guide).label("med_guide"),
+        ).group_by(*grouping)
+    )).all()
+
+    breakdown: dict[tuple[str, str], list[s.RigFilterStats]] = {}
+    for r in sorted(rows, key=lambda r: (-r.frames, r.filter or "")):
+        if r.is_total or r.filter is None:
+            continue
+        breakdown.setdefault((r.telescope, r.camera), []).append(s.RigFilterStats(
+            filter=r.filter,
+            frames=r.frames,
+            integration_seconds=float(r.seconds),
+            median_hfr=_rounded(r.med_hfr),
+            median_fwhm_arcsec=_rounded(r.med_fwhm),
+            median_eccentricity=_rounded(r.med_ecc),
+        ))
+
+    totals = sorted(
+        (r for r in rows if r.is_total),
+        key=lambda r: (-r.frames, r.telescope, r.camera),
+    )
+    return [
+        s.RigStats(
+            telescope=r.telescope,
+            camera=r.camera,
+            frames=r.frames,
+            integration_seconds=float(r.seconds),
+            nights=r.nights,
+            first_night=str(r.first_night) if r.first_night else None,
+            last_night=str(r.last_night) if r.last_night else None,
+            targets=r.targets,
+            median_hfr=_rounded(r.med_hfr),
+            median_fwhm_arcsec=_rounded(r.med_fwhm),
+            fwhm_frame_count=r.fwhm_n,
+            median_eccentricity=_rounded(r.med_ecc),
+            median_guiding_rms_arcsec=_rounded(r.med_guide),
+            filters=breakdown.get((r.telescope, r.camera), []) if include_filters else None,
+        )
+        for r in totals[:_RIG_LIMIT]
+    ]
+
+
 # --- Mosaics ---------------------------------------------------------------
 
 @router.get("/mosaics", response_model=list[s.V1MosaicSummary])
@@ -633,12 +1088,54 @@ async def get_mosaic(
 
 # --- Scan ------------------------------------------------------------------
 
+# Written when a scan that ingested files completes (scan_state.
+# check_complete_sync) and never expired, unlike the live state hash, which
+# goes 24 hours after completion.
+_SCAN_SUMMARY_KEY = "galactilog:scan_summary"
+
+
+def _last_scan(raw) -> s.ScanLastSummary | None:
+    """The stored last-scan summary, or None for anything unreadable.
+
+    Only the model's own fields are copied out, so a key added to the stored
+    document later does not reach the public response by default.
+    targets_created is left behind on purpose: nothing ever updates it from
+    the 0 it is written with, so publishing it would state that no scan has
+    ever created a target.
+    """
+    import json
+
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return None
+        return s.ScanLastSummary(
+            **{k: data.get(k) for k in s.ScanLastSummary.model_fields}
+        )
+    except (TypeError, ValueError):
+        return None
+
+
 @router.get("/scan/status", response_model=s.ScanStatus)
 async def scan_status():
+    """Live scan progress, plus counts from the last scan that completed.
+
+    Counts only: the list of files that failed (paths and error text) stays
+    on the admin API.
+    """
     from app.services.scan_state import get_scan_state
 
     async with async_redis() as r:
         snap = await get_scan_state(r)
+        try:
+            summary = _last_scan(await r.get(_SCAN_SUMMARY_KEY))
+        except Exception:
+            # The summary is a courtesy next to the live state just read; it
+            # must not turn a status poll into an error.
+            logger.debug("v1 scan_status: could not read the scan summary", exc_info=True)
+            summary = None
     return s.ScanStatus(
         state=snap.state,
         running=snap.state in ("scanning", "ingesting", "stalled"),
@@ -649,8 +1146,20 @@ async def scan_status():
         total=snap.total,
         completed=snap.completed,
         failed=snap.failed,
+        cancelled=snap.cancelled,
+        new_files=snap.new_files,
+        changed_files=snap.changed_files,
+        removed=snap.removed,
+        skipped_calibration=snap.skipped_calibration,
+        csv_enriched=snap.csv_enriched,
+        phd2_state=snap.phd2_state,
+        phd2_found=snap.phd2_found,
+        phd2_checked=snap.phd2_checked,
+        phd2_ingested=snap.phd2_ingested,
+        phd2_failed=snap.phd2_failed,
         percent=snap.percent,
         message=snap.message,
+        last_scan=summary,
     )
 
 
@@ -787,3 +1296,89 @@ async def put_session_notes(
         )
     except ValueError:
         raise HTTPException(status_code=400, detail="date must be YYYY-MM-DD")
+
+
+# Appending is the write to prefer for anything automated: it cannot remove
+# or replace what is already in the notes, where the PUT routes above can.
+
+def _api_key_source(key=Depends(require_write_key)) -> str:
+    """Who an appended entry is stamped as written by, for a /api/v1 call.
+
+    A dependency rather than something the handlers work out from the request,
+    so the MCP tools, which call the handlers as plain functions, pass their
+    own source string in its place.
+    """
+    return f'API key "{key.name}"'
+
+
+def _notes_too_long() -> HTTPException:
+    from app.services.notes_append import NOTES_CEILING
+
+    return HTTPException(
+        status_code=409,
+        detail=f"Notes are full: appending would pass the {NOTES_CEILING} character limit",
+    )
+
+
+@router.post(
+    "/targets/{target_id}/notes/append",
+    response_model=s.NotesAppended,
+    dependencies=[Depends(require_write_key)],
+)
+async def append_target_notes(
+    target_id: uuid.UUID,
+    body: s.NotesAppend,
+    source: str = Depends(_api_key_source),
+    session: AsyncSession = Depends(get_session),
+):
+    """Add a dated entry to the end of a target's notes.
+
+    The existing notes are neither returned nor replaceable through this
+    route; the response carries only their new total length.
+    """
+    from app.services.notes_append import NotesTooLong, append_to_target_notes
+
+    try:
+        length = await append_to_target_notes(session, target_id, body.text, source)
+    except NotesTooLong:
+        raise _notes_too_long()
+    if length is None:
+        raise HTTPException(status_code=404, detail="Target not found")
+    return s.NotesAppended(status="ok", notes_length=length)
+
+
+@router.post(
+    "/targets/{target_id}/sessions/{date}/notes/append",
+    response_model=s.NotesAppended,
+    dependencies=[Depends(require_write_key)],
+)
+async def append_session_notes(
+    target_id: uuid.UUID,
+    date: str,
+    body: s.NotesAppend,
+    source: str = Depends(_api_key_source),
+    session: AsyncSession = Depends(get_session),
+):
+    """Add a dated entry to the end of one night's notes for a target."""
+    from datetime import date as date_type
+
+    from app.services.notes_append import (
+        NotesTooLong, append_to_session_notes, night_has_frames,
+    )
+
+    try:
+        session_date = date_type.fromisoformat(date)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="date must be YYYY-MM-DD")
+    await _require_target(session, target_id)
+    # Notes rows are keyed by date alone, so without this a mistyped date
+    # would create a note for a night that no page ever shows.
+    if not await night_has_frames(session, target_id, session_date):
+        raise HTTPException(status_code=404, detail="No session on that date for this target")
+    try:
+        length = await append_to_session_notes(
+            session, target_id, session_date, body.text, source,
+        )
+    except NotesTooLong:
+        raise _notes_too_long()
+    return s.NotesAppended(status="ok", notes_length=length)

@@ -15,7 +15,14 @@ from app.models.api_key import ApiKey
 from app.services.auth import hash_token
 
 KEY_PREFIX = "glg_"
+# MCP keys carry their own prefix so one is recognisable at a glance, in the
+# admin list and in a client config. Still 12 stored characters: "glg_mcp_"
+# plus four hex.
+MCP_KEY_PREFIX = "glg_mcp_"
 PREFIX_LEN = 12
+
+SCOPE_API = "api"
+SCOPE_MCP = "mcp"
 
 # How stale last_used_at is allowed to get. Writing it on every request would
 # turn a read-only API call into a write plus a commit; a minute of resolution
@@ -23,13 +30,16 @@ PREFIX_LEN = 12
 LAST_USED_RESOLUTION = timedelta(seconds=60)
 
 
-async def verify_api_key(session: AsyncSession, raw: str) -> ApiKey | None:
-    """Return the live ApiKey for a raw key, or None if unknown or revoked."""
+async def verify_api_key(
+    session: AsyncSession, raw: str, scope: str = SCOPE_API,
+) -> ApiKey | None:
+    """Return the live ApiKey for a raw key, or None if unknown, revoked or
+    issued for a different surface than ``scope``."""
     result = await session.execute(
         select(ApiKey).where(ApiKey.key_hash == hash_token(raw))
     )
     key = result.scalar_one_or_none()
-    if key is None or key.revoked_at is not None:
+    if key is None or key.revoked_at is not None or key.scope != scope:
         return None
 
     now = datetime.now(timezone.utc)
@@ -41,14 +51,18 @@ async def verify_api_key(session: AsyncSession, raw: str) -> ApiKey | None:
     return key
 
 
-async def create_api_key(session: AsyncSession, name: str, can_write: bool) -> tuple[ApiKey, str]:
+async def create_api_key(
+    session: AsyncSession, name: str, can_write: bool, scope: str = SCOPE_API,
+) -> tuple[ApiKey, str]:
     """Create a key and return (record, raw key). The raw key is the only copy."""
-    raw = KEY_PREFIX + secrets.token_hex(20)
+    prefix = MCP_KEY_PREFIX if scope == SCOPE_MCP else KEY_PREFIX
+    raw = prefix + secrets.token_hex(20)
     key = ApiKey(
         name=name,
         key_hash=hash_token(raw),
         prefix=raw[:PREFIX_LEN],
         can_write=can_write,
+        scope=scope,
     )
     session.add(key)
     await session.commit()

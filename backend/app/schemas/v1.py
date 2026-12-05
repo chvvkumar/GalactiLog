@@ -15,7 +15,9 @@ take the prefix only when they actually collide -
 tests/test_schema_name_collisions.py is the check.
 """
 
-from pydantic import BaseModel
+from typing import Annotated, Literal
+
+from pydantic import BaseModel, StringConstraints
 
 
 class Position(BaseModel):
@@ -47,6 +49,11 @@ class TargetPage(BaseModel):
     page: int
     page_size: int
     total: int
+    # What each item's totals (integration, frames, filter_totals, equipment,
+    # first/last night) were summed over. "matching_frames" when the request
+    # narrowed frames by camera, telescope, filter or date: the totals are
+    # then a part of the target, under the same field names.
+    totals_scope: Literal["all_frames", "matching_frames"] = "all_frames"
 
 
 class TargetDetail(TargetSummary):
@@ -89,6 +96,33 @@ class SessionFilter(BaseModel):
     median_eccentricity: float | None = None
 
 
+class SessionGuiding(BaseModel):
+    """PHD2 guiding for the night on this rig, rolled up across its sessions.
+
+    RMS is frame-count weighted over the sessions long enough to mean
+    anything; gated_session_count says how many were too short and left out.
+    Event counts cover every session. Projected from schemas/phd2.py without
+    the PHD2 profile names, which identify the user's configuration, not the
+    night.
+    """
+
+    session_count: int
+    gated_session_count: int
+    # Guide-camera exposures, not imaging frames.
+    frame_count: int
+    rms_total_arcsec: float | None = None
+    rms_ra_arcsec: float | None = None
+    rms_dec_arcsec: float | None = None
+    drop_count: int = 0
+    max_drop_run: int = 0
+    unguided_seconds: float = 0.0
+    dither_count: int = 0
+    settle_failed_count: int = 0
+    settle_median_s: float | None = None
+    # PHD2's own calibration warnings for the night, e.g. "Orthogonality".
+    cal_issues: list[str] = []
+
+
 class SessionDetail(BaseModel):
     target_name: str
     date: str
@@ -113,6 +147,8 @@ class SessionDetail(BaseModel):
     median_ambient_temp: float | None = None
     median_humidity: float | None = None
     median_cloud_cover: float | None = None
+    # None when no guide log is attributed to this night and telescope.
+    guiding: SessionGuiding | None = None
     notes: str | None = None
 
 
@@ -197,6 +233,51 @@ class EquipmentCount(BaseModel):
     integration_seconds: float = 0
 
 
+class EquipmentNights(EquipmentCount):
+    nights: int = 0
+
+
+class EquipmentList(BaseModel):
+    """Canonical equipment names with usage, LIGHT frames only."""
+
+    cameras: list[EquipmentNights] = []
+    telescopes: list[EquipmentNights] = []
+    filters: list[EquipmentCount] = []
+
+
+class RigFilterStats(BaseModel):
+    filter: str
+    frames: int
+    integration_seconds: float
+    median_hfr: float | None = None
+    median_fwhm_arcsec: float | None = None
+    median_eccentricity: float | None = None
+
+
+class RigStats(BaseModel):
+    """One telescope + camera pair, by canonical name."""
+
+    telescope: str
+    camera: str
+    frames: int
+    integration_seconds: float
+    nights: int = 0
+    first_night: str | None = None
+    last_night: str | None = None
+    targets: int = 0
+    # Pixels: only comparable between rigs that share a plate scale.
+    median_hfr: float | None = None
+    # Arcseconds as stored, from the N.I.N.A. Session Metadata CSV, which
+    # covers only part of a library: fwhm_frame_count is how many of `frames`
+    # the median rests on.
+    median_fwhm_arcsec: float | None = None
+    fwhm_frame_count: int = 0
+    median_eccentricity: float | None = None
+    median_guiding_rms_arcsec: float | None = None
+    # None unless asked for with include_filters.
+    filters: list[RigFilterStats] | None = None
+
+
 class V1TopTarget(BaseModel):
     name: str
     integration_seconds: float
@@ -209,6 +290,27 @@ class StatsOverview(BaseModel):
     cameras: list[EquipmentCount] = []
     telescopes: list[EquipmentCount] = []
     site: StatsSite | None = None
+
+
+# --- Notes -----------------------------------------------------------------
+
+# One appended note entry. Stripped before the length is judged, so a
+# whitespace-only text fails min_length instead of storing an empty entry.
+# Shared with the MCP append tools so both surfaces accept the same text.
+NoteText = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=2000),
+]
+
+
+class NotesAppend(BaseModel):
+    text: NoteText
+
+
+class NotesAppended(BaseModel):
+    status: str
+    # Length of the whole notes after the append. The text itself is not
+    # echoed: the caller sent it, and the rest is not theirs to be handed.
+    notes_length: int
 
 
 # --- Mosaics ---------------------------------------------------------------
@@ -325,6 +427,25 @@ class V1Guiding(BaseModel):
 
 # --- Scan ------------------------------------------------------------------
 
+class ScanLastSummary(BaseModel):
+    """Counts from the last scan that ingested files and ran to completion.
+
+    Kept apart from the live counters because it has no expiry: it still
+    answers "did the last scan work" after the live state has aged out. Every
+    field is optional so a summary written by an older release still reads.
+    """
+
+    # ISO 8601 UTC, unlike the live state's unix-seconds completed_at.
+    completed_at: str | None = None
+    files_ingested: int | None = None
+    # Filled in by the post-scan maintenance tasks, up to a few minutes after
+    # completed_at; 0 until then.
+    targets_updated: int | None = None
+    duplicates_found: int | None = None
+    unresolved_names: int | None = None
+    errors: int | None = None
+
+
 class ScanStatus(BaseModel):
     state: str
     running: bool
@@ -335,8 +456,24 @@ class ScanStatus(BaseModel):
     total: int = 0
     completed: int = 0
     failed: int = 0
+    # Queued files skipped because the scan was stopped; not failures.
+    cancelled: int = 0
+    new_files: int = 0
+    changed_files: int = 0
+    removed: int = 0
+    skipped_calibration: int = 0
+    csv_enriched: int = 0
+    # The guide-log pass runs on after `state` reads "complete". phd2_state is
+    # "pending" or "running" while it does, and the phd2_* counts are final
+    # only once it is back to "".
+    phd2_state: str = ""
+    phd2_found: int = 0
+    phd2_checked: int = 0
+    phd2_ingested: int = 0
+    phd2_failed: int = 0
     percent: float = 0.0
     message: str = ""
+    last_scan: ScanLastSummary | None = None
 
 
 class ScanAccepted(BaseModel):

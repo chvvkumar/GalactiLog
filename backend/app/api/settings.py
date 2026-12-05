@@ -24,6 +24,7 @@ from app.schemas.settings import (
     GraphSettings, default_graph_settings,
     ColumnVisibility,
     ActivitySettingsResponse, ActivitySettingsUpdate,
+    McpSettings,
 )
 from app.services.activity import emit
 
@@ -410,6 +411,45 @@ async def update_activity_settings(
         )
 
     return _activity_settings_payload(row.general)
+
+
+@router.get("/mcp", response_model=McpSettings)
+async def get_mcp_settings(
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(require_admin),
+):
+    """Return whether the MCP endpoint is switched on."""
+    row = await _get_or_create_settings(session)
+    return McpSettings(enabled=bool((row.general or {}).get("mcp_enabled", False)))
+
+
+@router.put("/mcp", response_model=McpSettings)
+async def update_mcp_settings(
+    payload: McpSettings,
+    session: AsyncSession = Depends(get_session),
+    user: User = Depends(require_admin),
+):
+    """Switch the MCP endpoint on or off.
+
+    Stored as a raw key on `general` rather than a GeneralSettings field, for
+    the same reason as setup_completed_at: a settings page holding a stale
+    copy of the model would otherwise switch it back with its next full PUT.
+    """
+    row = await _get_or_create_settings(session)
+    old_general = dict(row.general or {})
+    was_enabled = bool(old_general.get("mcp_enabled", False))
+    row.general = {**old_general, "mcp_enabled": payload.enabled, "_migrated": True}
+    await session.commit()
+
+    if was_enabled != payload.enabled:
+        await emit(
+            session, category="user_action",
+            severity="warning" if payload.enabled else "info",
+            event_type="settings_changed",
+            message=f"MCP server {'enabled' if payload.enabled else 'disabled'}",
+            details={"keys": ["mcp_enabled"]}, actor=user.username,
+        )
+    return McpSettings(enabled=payload.enabled)
 
 
 @router.put("/filters", response_model=SettingsResponse)
