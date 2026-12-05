@@ -31,9 +31,8 @@ from app.main import app
 from app.api.deps import get_current_user, require_admin
 from app.api.mcp import PROTOCOL_VERSIONS
 from app.api.mcp.tools import TEXT_LIMIT, TOOLS
-from app.api.stats import _STATS_CACHE_KEY
 from app.api.v1 import v1_app
-from app.config import async_redis
+from app.schemas import v1 as v1_schemas
 from app.database import get_session
 from app.models import Image, Target
 from app.models.mosaic import Mosaic
@@ -129,14 +128,6 @@ async def env():
     # and leave /api/v1 reading a dict nobody writes to, so the two tests here
     # that cross onto /api/v1 would get the real engine. Point it back.
     v1_app.dependency_overrides = app.dependency_overrides
-
-    # The stats endpoint answers from a Redis cache for a few minutes, which
-    # would otherwise serve totals seeded by an earlier test file.
-    try:
-        async with async_redis() as r:
-            await r.delete(_STATS_CACHE_KEY)
-    except Exception:
-        pass
 
     yield SimpleNamespace(
         read=read_raw, write=write_raw, revoked=revoked_raw, api=api_raw,
@@ -603,7 +594,7 @@ async def test_frames_reject_an_unknown_column(env):
 
 
 @pytest.mark.asyncio
-async def test_export_nights_stats_and_mosaics(env):
+async def test_export_nights_and_mosaics(env):
     export = await _tool_ok(env.read, "get_acquisition_export",
                             {"target_id": env.target, "dates": [str(D1)]})
     assert export["dates"] == [str(D1)]
@@ -611,9 +602,6 @@ async def test_export_nights_stats_and_mosaics(env):
 
     nights = (await _tool_ok(env.read, "list_nights", {"year": 2024}))["items"]
     assert [n["date"] for n in nights] == [str(D1), str(D2)]
-
-    stats = await _tool_ok(env.read, "get_library_stats")
-    assert stats["totals"]["frames"] == 3 and stats["totals"]["nights"] == 2
 
     mosaics = (await _tool_ok(env.read, "list_mosaics"))["items"]
     assert mosaics[0]["id"] == env.mosaic and "notes" not in mosaics[0]
@@ -623,6 +611,25 @@ async def test_export_nights_stats_and_mosaics(env):
                             {"mosaic_id": env.mosaic, "include_notes": True})
     assert mosaic["notes"] == "mosaic notes"
     assert mosaic["panels"][0]["target_id"] == env.target
+
+
+@pytest.mark.asyncio
+async def test_library_stats_passes_the_v1_overview_through(env):
+    """The v1 handler is stubbed: on a cache miss the stats endpoint fans out
+    over the application's own engine rather than the request session, and
+    its answers are cached in Redis, so its numbers in a shared test run
+    belong to whichever file touched it last. What is checked here is the
+    tool's own part: the overview arrives intact, minus nulls."""
+    overview = v1_schemas.StatsOverview(
+        totals=v1_schemas.StatsTotals(targets=1, frames=3, integration_seconds=900.0, nights=2),
+        filter_usage={"Ha": 900.0},
+        cameras=[v1_schemas.EquipmentCount(name="ASI2600", frame_count=3, integration_seconds=900.0)],
+    )
+    with patch("app.api.v1.routes.stats", new=AsyncMock(return_value=overview)):
+        stats = await _tool_ok(env.read, "get_library_stats")
+    assert stats["totals"] == {"targets": 1, "frames": 3, "integration_seconds": 900.0, "nights": 2}
+    assert stats["cameras"][0]["name"] == "ASI2600"
+    assert "site" not in stats
 
 
 # ---------------------------------------------------------------------------
