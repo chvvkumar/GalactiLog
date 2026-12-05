@@ -31,6 +31,9 @@ from app.main import app
 from app.api.deps import get_current_user, require_admin
 from app.api.mcp import PROTOCOL_VERSIONS
 from app.api.mcp.tools import TEXT_LIMIT, TOOLS
+from app.api.stats import _STATS_CACHE_KEY
+from app.api.v1 import v1_app
+from app.config import async_redis
 from app.database import get_session
 from app.models import Image, Target
 from app.models.mosaic import Mosaic
@@ -120,6 +123,20 @@ async def env():
             yield s
 
     app.dependency_overrides[get_session] = _override_session
+    # create_app() points the one module-level v1_app at the overrides of
+    # whichever application was built last. Test files that build their own
+    # app (test_exception_handler, test_curated_events) run before this one
+    # and leave /api/v1 reading a dict nobody writes to, so the two tests here
+    # that cross onto /api/v1 would get the real engine. Point it back.
+    v1_app.dependency_overrides = app.dependency_overrides
+
+    # The stats endpoint answers from a Redis cache for a few minutes, which
+    # would otherwise serve totals seeded by an earlier test file.
+    try:
+        async with async_redis() as r:
+            await r.delete(_STATS_CACHE_KEY)
+    except Exception:
+        pass
 
     yield SimpleNamespace(
         read=read_raw, write=write_raw, revoked=revoked_raw, api=api_raw,

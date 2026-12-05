@@ -757,9 +757,9 @@ async def test_mount_does_not_double_apply_the_key_dependency(v1env):
     real = deps.verify_api_key
     calls = []
 
-    async def counting(session, raw):
+    async def counting(session, raw, *scope):
         calls.append(raw)
-        return await real(session, raw)
+        return await real(session, raw, *scope)
 
     with patch.object(deps, "verify_api_key", counting):
         assert (await _call("GET", "/api/v1/targets", v1env.write)).status_code == 200
