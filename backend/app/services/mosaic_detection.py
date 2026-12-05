@@ -30,7 +30,8 @@ from app.models.mosaic import Mosaic
 from app.models.mosaic_panel import MosaicPanel
 from app.models.mosaic_panel_session import MosaicPanelSession
 from app.models.mosaic_suggestion import MosaicSuggestion
-from app.services.coordinates import _parse_ra, _parse_coord
+from app.services.coordinates import _parse_ra, _parse_coord  # noqa: F401
+from app.services.coordinates import frame_coords as _frame_coords
 from app.services.units import arcsec_per_pixel
 from app.services.panel_tokens import (  # noqa: F401 -- re-exported
     _TILE_RE, _keyword_regex, match_panel_token_full, match_panel_token,
@@ -60,29 +61,6 @@ DEFAULT_TOLERANCE_ARCMIN = 12.0
 class TargetCenter:
     ra: float   # degrees, 0-360
     dec: float  # degrees
-
-
-def _frame_coords(header: dict) -> tuple[float, float] | None:
-    """Extract (ra_deg, dec_deg) from one frame's headers.
-
-    Prefer decimal RA/DEC; fall back to sexagesimal OBJCTRA/OBJCTDEC.
-    Returns None if neither pair yields a valid coordinate.
-    """
-    if not header:
-        return None
-    ra = _parse_ra(header.get("RA"))
-    dec = _parse_coord(header.get("DEC"))
-    if ra is None:
-        ra = _parse_ra(header.get("OBJCTRA"))
-    if dec is None:
-        dec = _parse_coord(header.get("OBJCTDEC"))
-    if ra is None or dec is None:
-        return None
-    # Guard against obviously invalid values.
-    if not (-90.0 <= dec <= 90.0):
-        return None
-    ra = ra % 360.0
-    return ra, dec
 
 
 def robust_median_center(frames: list[dict]) -> TargetCenter | None:
