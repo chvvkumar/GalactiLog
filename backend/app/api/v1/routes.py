@@ -710,6 +710,141 @@ async def export_target(
     )
 
 
+@router.get("/targets/{target_id}/integration", response_model=s.TargetIntegration)
+async def get_target_integration(
+    target_id: uuid.UUID,
+    date_from: str | None = Query(None, pattern=_NIGHT, description="First night, YYYY-MM-DD, inclusive."),
+    date_to: str | None = Query(None, pattern=_NIGHT, description="Last night, YYYY-MM-DD, inclusive."),
+    telescope: str | None = Query(None, min_length=1, description="Only this telescope. A raw or a canonical name."),
+    camera: str | None = Query(None, min_length=1, description="Only this camera. A raw or a canonical name."),
+    filter: str | None = Query(
+        None, min_length=1, description="Only this filter. An alias selects the filter it stands for.",
+    ),
+    max_hfr: float | None = Query(None, description="Usable only at or below this HFR, pixels."),
+    max_fwhm: float | None = Query(None, description="Usable only at or below this FWHM, arcseconds."),
+    max_eccentricity: float | None = Query(None, description="Usable only at or below this eccentricity."),
+    min_stars: int | None = Query(None, description="Usable only with at least this many detected stars."),
+    max_guiding_rms: float | None = Query(
+        None, description="Usable only at or below this total guiding RMS, arcseconds.",
+    ),
+    max_airmass: float | None = Query(None, description="Usable only at or below this airmass."),
+    session: AsyncSession = Depends(get_session),
+):
+    """A target's LIGHT integration per telescope + camera + filter, raw and
+    after quality cuts.
+
+    Split per rig because HFR is in pixels: one HFR cut means different
+    seeing on rigs with different plate scales. usable_frames and
+    usable_seconds count frames passing EVERY cut given. A frame with no
+    value for a cut's metric is not usable (an unmeasured frame is not known
+    to be good) and is counted in missing_metric_frames; a 0 HFR, FWHM,
+    eccentricity or guiding RMS means "not measured" and counts as missing
+    too. Bounds are inclusive. Names are canonical; frames with no
+    telescope, camera or filter form groups with that name null.
+    """
+    from sqlalchemy import and_, false, or_, true
+
+    from app.services.equipment_aliases import _norm_case
+
+    target = await _require_target(session, target_id)
+    first = _parse_night(date_from, "date_from") if date_from is not None else None
+    last = _parse_night(date_to, "date_to") if date_to is not None else None
+    if first is not None and last is not None and first > last:
+        raise HTTPException(status_code=400, detail="date_from must not be after date_to")
+
+    filter_map, cam_map, tel_map = await load_alias_maps(session)
+    where = [Image.resolved_target_id == target_id, Image.image_type == "LIGHT"]
+    if first is not None:
+        where.append(Image.session_date >= first)
+    if last is not None:
+        where.append(Image.session_date <= last)
+    # A raw spelling and the canonical name select the same frames: fold to
+    # canonical, then match every spelling stored under it.
+    if telescope is not None:
+        canonical = normalize_equipment(telescope.strip(), tel_map)
+        where.append(Image.telescope.in_(expand_canonical(canonical, tel_map)))
+    if camera is not None:
+        canonical = normalize_equipment(camera.strip(), cam_map)
+        where.append(Image.camera.in_(expand_canonical(canonical, cam_map)))
+    if filter is not None:
+        canonical = normalize_filter(filter.strip(), filter_map)
+        where.append(Image.filter_used.in_(expand_canonical(canonical, filter_map)))
+
+    # (metric, bound, is_upper). Zeros are nulled as in the rig stats: a 0
+    # HFR would otherwise pass any max_hfr cut. Star counts and airmass keep
+    # 0, which a real cut rejects on its own.
+    cuts = [
+        (func.nullif(Image.median_hfr, 0), max_hfr, True),
+        # The same column FRAME_SORT_COLUMNS calls fwhm_arcsec.
+        (func.nullif(Image.fwhm, 0), max_fwhm, True),
+        (func.nullif(Image.eccentricity, 0), max_eccentricity, True),
+        (Image.detected_stars, min_stars, False),
+        (func.nullif(Image.guiding_rms_arcsec, 0), max_guiding_rms, True),
+        (Image.airmass, max_airmass, True),
+    ]
+    applied = [(col, bound, upper) for col, bound, upper in cuts if bound is not None]
+    # A comparison with NULL is NULL, so a frame missing any cut metric is
+    # never counted by the FILTER below: the conservative reading.
+    usable = and_(*[
+        col <= bound if upper else col >= bound for col, bound, upper in applied
+    ]) if applied else true()
+    missing = or_(*[col.is_(None) for col, _, _ in applied]) if applied else false()
+
+    # Canonical names are computed in a subquery and grouped on outside: the
+    # alias CASE carries bound parameters, and Postgres would not see the
+    # SELECT and GROUP BY copies of it as the same expression.
+    f = (
+        select(
+            _norm_case(Image.telescope, tel_map).label("telescope"),
+            _norm_case(Image.camera, cam_map).label("camera"),
+            _norm_case(Image.filter_used, filter_map).label("filter"),
+            func.coalesce(Image.exposure_time, 0).label("exposure"),
+            usable.label("usable"),
+            missing.label("missing"),
+        )
+        .where(*where)
+        .subquery()
+    )
+    rows = (await session.execute(
+        select(
+            f.c.telescope, f.c.camera, f.c.filter,
+            func.count().label("frames"),
+            func.coalesce(func.sum(f.c.exposure), 0).label("seconds"),
+            func.count().filter(f.c.usable).label("usable_frames"),
+            func.coalesce(func.sum(f.c.exposure).filter(f.c.usable), 0).label("usable_seconds"),
+            func.count().filter(f.c.missing).label("missing"),
+        ).group_by(f.c.telescope, f.c.camera, f.c.filter)
+    )).all()
+
+    groups = [
+        s.IntegrationGroup(
+            telescope=r.telescope, camera=r.camera, filter=r.filter,
+            frames=r.frames, integration_seconds=float(r.seconds),
+            usable_frames=r.usable_frames, usable_seconds=float(r.usable_seconds),
+            missing_metric_frames=r.missing,
+        )
+        for r in sorted(rows, key=lambda r: (
+            -float(r.seconds), r.telescope or "", r.camera or "", r.filter or "",
+        ))
+    ]
+    return s.TargetIntegration(
+        target_id=str(target.id),
+        name=target.primary_name,
+        date_from=first.isoformat() if first else None,
+        date_to=last.isoformat() if last else None,
+        cuts=s.IntegrationCuts(
+            max_hfr=max_hfr, max_fwhm=max_fwhm, max_eccentricity=max_eccentricity,
+            min_stars=min_stars, max_guiding_rms=max_guiding_rms, max_airmass=max_airmass,
+        ),
+        frames=sum(g.frames for g in groups),
+        integration_seconds=sum(g.integration_seconds for g in groups),
+        usable_frames=sum(g.usable_frames for g in groups),
+        usable_seconds=sum(g.usable_seconds for g in groups),
+        missing_metric_frames=sum(g.missing_metric_frames for g in groups),
+        groups=groups,
+    )
+
+
 @router.get("/targets/{target_id}/thumbnail", response_class=FileResponse)
 async def get_target_thumbnail(
     target_id: uuid.UUID,

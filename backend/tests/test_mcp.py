@@ -1142,6 +1142,51 @@ async def test_rig_stats_descriptions_carry_the_unit_caveats():
 
 
 @pytest.mark.asyncio
+async def test_target_integration(env):
+    assert "get_target_integration" in {
+        t["name"] for t in (await _rpc(env.read, "tools/list"))["result"]["tools"]
+    }
+
+    # HFR 2, 3 and 4: the inclusive cut keeps two. Unset cuts are dropped.
+    data = await _tool_ok(env.read, "get_target_integration", {
+        "target_id": env.target, "max_hfr": 3.0,
+    })
+    group = {
+        "telescope": "Esprit 100", "camera": "ASI2600", "filter": "Ha",
+        "frames": 3, "integration_seconds": 900.0,
+        "usable_frames": 2, "usable_seconds": 600.0, "missing_metric_frames": 0,
+    }
+    assert data == {
+        "target_id": env.target, "name": "M 42", "cuts": {"max_hfr": 3.0},
+        **{k: v for k, v in group.items() if k not in ("telescope", "camera", "filter")},
+        "groups": [group],
+    }
+
+    # One night; every frame has 500 stars, so min_stars=600 passes none.
+    data = await _tool_ok(env.read, "get_target_integration", {
+        "target_id": env.target, "date_from": str(D2), "date_to": str(D2), "min_stars": 600,
+    })
+    assert (data["frames"], data["usable_frames"], data["missing_metric_frames"]) == (1, 0, 0)
+
+    # No guiding RMS was seeded: unmeasured frames are never usable.
+    data = await _tool_ok(env.read, "get_target_integration", {
+        "target_id": env.target, "max_guiding_rms": 1.0,
+    })
+    assert (data["usable_frames"], data["missing_metric_frames"]) == (0, 3)
+
+    result = await _tool(env.read, "get_target_integration", {"target_id": str(uuid.uuid4())})
+    assert result["isError"] is True
+    assert "not found" in result["content"][0]["text"].lower()
+
+
+@pytest.mark.asyncio
+async def test_target_integration_description_explains_the_per_rig_split():
+    description = TOOLS["get_target_integration"].description
+    assert "pixels" in description and "per rig" in description
+    assert "list_target_frames" in description and "missing_metric_frames" in description
+
+
+@pytest.mark.asyncio
 async def test_session_carries_guiding_when_a_guide_log_covers_the_night(env):
     from app.models.phd2 import Phd2Log, Phd2Session
 

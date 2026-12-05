@@ -411,6 +411,7 @@ async def test_no_internal_keys_leak_anywhere(v1env):
         "/api/v1/targets?filters=Ha&date_from=2024-05-10&hfr_max=5",
         f"/api/v1/targets/{v1env.target}/frames?filter=Ha&sort_by=hfr&sort_dir=desc",
         f"/api/v1/targets/{v1env.target}/export",
+        f"/api/v1/targets/{v1env.target}/integration?max_hfr=2.5",
         "/api/v1/search?q=M%2042",
         "/api/v1/nights?year=2024",
         "/api/v1/stats",
@@ -1045,6 +1046,119 @@ async def test_rigs_unknown_name_gives_an_empty_list(v1env):
 
 
 # ---------------------------------------------------------------------------
+# Usable integration
+# ---------------------------------------------------------------------------
+
+async def _second_rig(Session):
+    """Three 120 s L frames on M 42 from a second rig on D1: one measured
+    HFR, one 0 ("not measured") and one NULL. Plus a FLAT on the target,
+    which must count nowhere."""
+    async with Session() as s:
+        for i, hfr in enumerate([1.5, 0.0, None]):
+            s.add(_img(
+                resolved_target_id=TID_A, session_date=D1,
+                capture_date=datetime(2024, 5, 10, 21, i, tzinfo=timezone.utc),
+                exposure_time=120.0, filter_used="L", camera="ASI533MC",
+                telescope="RedCat 51", median_hfr=hfr,
+            ))
+        s.add(_img(
+            image_type="FLAT", resolved_target_id=TID_A, session_date=D1,
+            capture_date=datetime(2024, 5, 10, 18, 0, tzinfo=timezone.utc),
+            exposure_time=2.0, filter_used="L", camera="ASI533MC", telescope="RedCat 51",
+        ))
+        await s.commit()
+
+
+def _groups(data):
+    return [
+        (g["telescope"], g["camera"], g["filter"], g["frames"], g["integration_seconds"],
+         g["usable_frames"], g["usable_seconds"], g["missing_metric_frames"])
+        for g in data["groups"]
+    ]
+
+
+@pytest.mark.asyncio
+async def test_integration_splits_per_rig_and_is_all_usable_without_cuts(v1env):
+    await _second_rig(v1env.Session)
+    data = await _get_ok(f"/api/v1/targets/{v1env.target}/integration", v1env.read)
+    _assert_no_leak(data, "integration")
+    assert (data["target_id"], data["name"]) == (v1env.target, "M 42")
+    # Most integration first. The FLAT and NGC 7000's frame count nowhere.
+    assert _groups(data) == [
+        ("Esprit 100", "ASI2600MM", "Ha", 4, 1200.0, 4, 1200.0, 0),
+        ("RedCat 51", "ASI533MC", "L", 3, 360.0, 3, 360.0, 0),
+    ]
+    assert (data["frames"], data["integration_seconds"]) == (7, 1560.0)
+    assert (data["usable_frames"], data["usable_seconds"]) == (7, 1560.0)
+    assert data["missing_metric_frames"] == 0
+    assert data["cuts"] == {
+        "max_hfr": None, "max_fwhm": None, "max_eccentricity": None,
+        "min_stars": None, "max_guiding_rms": None, "max_airmass": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_integration_cuts_reduce_usable_and_unmeasured_frames_never_pass(v1env):
+    await _second_rig(v1env.Session)
+    base = f"/api/v1/targets/{v1env.target}/integration"
+
+    # HFR 2.0 and 2.1 pass on the Esprit, 2.2 and 3.0 fail; on the RedCat the
+    # 0 and the NULL frame are unmeasured, so not usable, and counted missing.
+    data = await _get_ok(f"{base}?max_hfr=2.15", v1env.read)
+    assert _groups(data) == [
+        ("Esprit 100", "ASI2600MM", "Ha", 4, 1200.0, 2, 600.0, 0),
+        ("RedCat 51", "ASI533MC", "L", 3, 360.0, 1, 120.0, 2),
+    ]
+    assert (data["usable_frames"], data["usable_seconds"], data["missing_metric_frames"]) == (3, 720.0, 2)
+    assert data["cuts"]["max_hfr"] == 2.15
+
+    # Cuts combine with AND. The RedCat frames carry no FWHM at all.
+    data = await _get_ok(f"{base}?max_hfr=2.15&max_fwhm=1.85", v1env.read)
+    assert _groups(data) == [
+        ("Esprit 100", "ASI2600MM", "Ha", 4, 1200.0, 1, 300.0, 0),
+        ("RedCat 51", "ASI533MC", "L", 3, 360.0, 0, 0.0, 3),
+    ]
+
+    # No seeded frame has a star count or guiding RMS: nothing is usable.
+    for cut in ("min_stars=1", "max_guiding_rms=5"):
+        data = await _get_ok(f"{base}?{cut}", v1env.read)
+        assert (data["frames"], data["usable_frames"], data["missing_metric_frames"]) == (7, 0, 7), cut
+
+
+@pytest.mark.asyncio
+async def test_integration_narrowed_by_date_rig_and_filter(v1env):
+    await _second_rig(v1env.Session)
+    base = f"/api/v1/targets/{v1env.target}/integration"
+
+    data = await _get_ok(f"{base}?date_from=2024-05-11", v1env.read)
+    assert _groups(data) == [("Esprit 100", "ASI2600MM", "Ha", 1, 300.0, 1, 300.0, 0)]
+    assert (data["date_from"], data["date_to"]) == ("2024-05-11", None)
+
+    # Both ends inclusive.
+    data = await _get_ok(f"{base}?date_from=2024-05-10&date_to=2024-05-10", v1env.read)
+    assert [(g["telescope"], g["frames"]) for g in data["groups"]] == [
+        ("Esprit 100", 3), ("RedCat 51", 3),
+    ]
+
+    data = await _get_ok(f"{base}?telescope=RedCat%2051", v1env.read)
+    assert [(g["telescope"], g["frames"]) for g in data["groups"]] == [("RedCat 51", 3)]
+    data = await _get_ok(f"{base}?filter=Ha", v1env.read)
+    assert [(g["filter"], g["frames"]) for g in data["groups"]] == [("Ha", 4)]
+    data = await _get_ok(f"{base}?camera=No%20Such%20Camera", v1env.read)
+    assert data["groups"] == [] and data["frames"] == 0
+
+
+@pytest.mark.asyncio
+async def test_integration_rejects_bad_dates_and_unknown_targets(v1env):
+    base = f"/api/v1/targets/{v1env.target}/integration"
+    for query in ("date_from=2024-02-31", "date_from=2024-05-11&date_to=2024-05-10"):
+        resp = await _call("GET", f"{base}?{query}", v1env.read)
+        assert resp.status_code == 400, f"{query}: {resp.text}"
+    resp = await _call("GET", f"/api/v1/targets/{uuid.uuid4()}/integration", v1env.read)
+    assert resp.status_code == 404, resp.text
+
+
+# ---------------------------------------------------------------------------
 # Actions
 # ---------------------------------------------------------------------------
 
@@ -1356,6 +1470,7 @@ V1_PATHS = {
     "/targets/{target_id}",
     "/targets/{target_id}/export",
     "/targets/{target_id}/frames",
+    "/targets/{target_id}/integration",
     "/targets/{target_id}/notes",
     "/targets/{target_id}/notes/append",
     "/targets/{target_id}/point/nina",

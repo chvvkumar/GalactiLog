@@ -71,6 +71,7 @@ Every key:
 | `get_guiding_stats` | Guiding performance per telescope |
 | `list_equipment` | Every camera, telescope and filter in the library |
 | `get_rig_stats` | Usage and typical image quality per telescope and camera pair |
+| `get_target_integration` | A target's integration per telescope, camera and filter, raw and after quality cuts (HFR, FWHM, eccentricity, stars, guiding RMS, airmass) |
 | `list_mosaics`, `get_mosaic` | Mosaic projects and panel progress |
 | `get_scan_status` | Whether a library scan is running, and a summary of the last one |
 

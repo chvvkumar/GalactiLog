@@ -294,6 +294,50 @@ class RigStats(BaseModel):
     filters: list[RigFilterStats] | None = None
 
 
+# --- Usable integration ----------------------------------------------------
+
+class IntegrationCuts(BaseModel):
+    """The quality cuts a usable-integration answer applied, as given."""
+
+    max_hfr: float | None = None
+    max_fwhm: float | None = None
+    max_eccentricity: float | None = None
+    min_stars: int | None = None
+    max_guiding_rms: float | None = None
+    max_airmass: float | None = None
+
+
+class IntegrationGroup(BaseModel):
+    """One telescope + camera + filter combination, by canonical name.
+
+    usable_* count the frames that pass every cut; a frame with no value for
+    a cut's metric does not, and is also counted in missing_metric_frames.
+    """
+
+    telescope: str | None = None
+    camera: str | None = None
+    filter: str | None = None
+    frames: int
+    integration_seconds: float
+    usable_frames: int
+    usable_seconds: float
+    missing_metric_frames: int
+
+
+class TargetIntegration(BaseModel):
+    target_id: str
+    name: str
+    date_from: str | None = None
+    date_to: str | None = None
+    cuts: IntegrationCuts
+    frames: int
+    integration_seconds: float
+    usable_frames: int
+    usable_seconds: float
+    missing_metric_frames: int
+    groups: list[IntegrationGroup] = []
+
+
 class V1TopTarget(BaseModel):
     name: str
     integration_seconds: float

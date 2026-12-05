@@ -328,6 +328,40 @@ async def get_rig_stats(a: RigStatsArgs, session: AsyncSession, key: ApiKey) -> 
     return {"items": [_dump(r) for r in rigs]}
 
 
+class TargetIntegrationArgs(_Args):
+    target_id: uuid.UUID = Field(description="Target id from search_targets or list_targets.")
+    date_from: str | None = Field(None, pattern=_DATE, description="Only nights on or after this, YYYY-MM-DD.")
+    date_to: str | None = Field(None, pattern=_DATE, description="Only nights on or before this, YYYY-MM-DD.")
+    telescope: str | None = Field(
+        None, min_length=1, max_length=255, description="Only this telescope, by a name from list_equipment.",
+    )
+    camera: str | None = Field(
+        None, min_length=1, max_length=255, description="Only this camera, by a name from list_equipment.",
+    )
+    filter: str | None = Field(None, min_length=1, max_length=50, description="Only this filter, e.g. 'Ha'.")
+    max_hfr: float | None = Field(
+        None, description="Usable only at or below this HFR, in PIXELS: choose it per rig.",
+    )
+    max_fwhm: float | None = Field(None, description="Usable only at or below this FWHM, arcseconds.")
+    max_eccentricity: float | None = Field(None, description="Usable only at or below this eccentricity.")
+    min_stars: int | None = Field(None, description="Usable only with at least this many detected stars.")
+    max_guiding_rms: float | None = Field(
+        None, description="Usable only at or below this total guiding RMS, arcseconds.",
+    )
+    max_airmass: float | None = Field(None, description="Usable only at or below this airmass.")
+
+
+async def get_target_integration(a: TargetIntegrationArgs, session: AsyncSession, key: ApiKey) -> dict:
+    out = await v1.get_target_integration(
+        target_id=a.target_id, date_from=a.date_from, date_to=a.date_to,
+        telescope=a.telescope, camera=a.camera, filter=a.filter,
+        max_hfr=a.max_hfr, max_fwhm=a.max_fwhm, max_eccentricity=a.max_eccentricity,
+        min_stars=a.min_stars, max_guiding_rms=a.max_guiding_rms, max_airmass=a.max_airmass,
+        session=session,
+    )
+    return _dump(out)
+
+
 class ListMosaicsArgs(_Args):
     include_notes: bool = Field(False, description="Also return each mosaic's notes.")
 
@@ -582,6 +616,22 @@ _TOOLS = [
          "on. Narrow with `telescope` / `camera` (an unknown name gives an "
          "empty list); `include_filters` adds a per-filter breakdown.",
          RigStatsArgs, get_rig_stats),
+    Tool("get_target_integration", "Get a target's usable integration",
+         "A target's light-frame integration per telescope + camera + filter, "
+         "raw and after quality cuts: frames and seconds, then usable_frames "
+         "and usable_seconds for the frames passing EVERY cut given (max_hfr, "
+         "max_fwhm, max_eccentricity, min_stars, max_guiding_rms, "
+         "max_airmass), plus overall totals. This is the tool for 'how many "
+         "usable hours' questions; do not page list_target_frames to count "
+         "them. HFR is in pixels, so the same value means different seeing on "
+         "rigs with different plate scales: that is why results are per rig, "
+         "and a max_hfr cut is best chosen for one rig (narrow with "
+         "`telescope` / `camera`). FWHM and guiding RMS are arcseconds. A "
+         "frame with no value for a cut's metric is NOT counted as usable and "
+         "is counted in missing_metric_frames instead; a 0 HFR, FWHM, "
+         "eccentricity or guiding RMS counts as no value. Narrow with "
+         "date_from / date_to (inclusive) and `filter`.",
+         TargetIntegrationArgs, get_target_integration),
     Tool("list_mosaics", "List mosaics",
          "Mosaic projects with panel count, totals and completion percentage.",
          ListMosaicsArgs, list_mosaics),
