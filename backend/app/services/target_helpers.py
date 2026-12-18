@@ -428,3 +428,65 @@ def compute_insights(
         insights.append(ecc_insight)
 
     return insights
+
+
+async def target_thumbnails(session, target_ids, filter_map: dict[str, str]) -> dict[str, dict]:
+    """Thumbnails available per target, for a whole page of target ids in ONE query.
+
+    Returns ``{str(target_id): {"reference_url": str | None, "filters": {name: url}}}``.
+    Per normalized filter the LIGHT frame with the lowest median_hfr wins (nulls
+    last), ties broken by the most recent capture_date. Ids with no Target row
+    are absent from the result.
+    """
+    from sqlalchemy import select
+    from app.models import Image, Target
+
+    if not target_ids:
+        return {}
+
+    best = (
+        select(
+            Image.resolved_target_id, Image.filter_used, Image.thumbnail_path,
+            Image.median_hfr, Image.capture_date,
+        )
+        .where(
+            Image.resolved_target_id.in_(target_ids),
+            Image.image_type == "LIGHT",
+            Image.thumbnail_path.isnot(None),
+        )
+        .distinct(Image.resolved_target_id, Image.filter_used)
+        .order_by(
+            Image.resolved_target_id, Image.filter_used,
+            Image.median_hfr.asc().nullslast(), Image.capture_date.desc().nullslast(),
+        )
+        .subquery()
+    )
+    rows = (await session.execute(
+        select(
+            Target.id, Target.reference_thumbnail_path,
+            best.c.filter_used, best.c.thumbnail_path, best.c.median_hfr, best.c.capture_date,
+        )
+        .outerjoin(best, best.c.resolved_target_id == Target.id)
+        .where(Target.id.in_(target_ids))
+    )).all()
+
+    out: dict[str, dict] = {}
+    ranks: dict[tuple[str, str], tuple] = {}
+    for tid, ref_path, raw_filter, thumb_path, hfr, captured in rows:
+        key = str(tid)
+        entry = out.setdefault(key, {
+            "reference_url": f"/api/targets/{key}/reference-thumbnail" if ref_path else None,
+            "filters": {},
+        })
+        if not thumb_path:
+            continue
+        name = normalize_filter(raw_filter, filter_map) or "No filter"
+        # Raw names that alias to one canonical filter compete on the same rule.
+        rank = (
+            hfr is None, hfr if hfr is not None else 0.0,
+            captured is None, -captured.timestamp() if captured else 0.0,
+        )
+        if (key, name) not in ranks or rank < ranks[(key, name)]:
+            ranks[(key, name)] = rank
+            entry["filters"][name] = f"/thumbnails/{thumb_path.split('/')[-1].split(chr(92))[-1]}"
+    return out

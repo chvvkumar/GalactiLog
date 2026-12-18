@@ -213,6 +213,7 @@ EXPECTED_TARGETS = {
         "mosaic_name": None,
         "custom_values": None,
         "user_defined": False,
+        "thumbnails": None,
     },
     "obj:NGC 7000": {
         "target_id": "obj:NGC 7000",
@@ -233,6 +234,7 @@ EXPECTED_TARGETS = {
         "mosaic_name": None,
         "custom_values": None,
         "user_defined": False,
+        "thumbnails": None,
     },
     "obj:__uncategorized__": {
         "target_id": "obj:__uncategorized__",
@@ -253,6 +255,7 @@ EXPECTED_TARGETS = {
         "mosaic_name": None,
         "custom_values": None,
         "user_defined": False,
+        "thumbnails": None,
     },
 }
 
@@ -644,3 +647,75 @@ async def test_search_includes_unresolved_groups(seeded_db):
     assert pseudo[0]["image_count"] == 1
     # Frames without an OBJECT header never appear as a mergeable group.
     assert all(r["id"] != "obj:__uncategorized__" for r in data)
+
+
+# ---------------------------------------------------------------------------
+# include_thumbnails (Dashboard grid view)
+# ---------------------------------------------------------------------------
+
+async def _exec(*objs, sql: str | None = None):
+    engine = create_async_engine(TEST_DB_URL, poolclass=None)
+    async with async_sessionmaker(engine, expire_on_commit=False)() as s:
+        s.add_all(objs)
+        if sql:
+            await s.execute(text(sql))
+        await s.commit()
+    await engine.dispose()
+
+
+def _thumb(filter_used, hfr, thumb, hour=20):
+    return _img(resolved_target_id=TID_M31, session_date=date(2024, 2, 1),
+                capture_date=datetime(2024, 2, 1, hour, 0, tzinfo=timezone.utc),
+                exposure_time=60.0, filter_used=filter_used, median_hfr=hfr,
+                thumbnail_path=thumb, raw_headers={"OBJECT": "M31"})
+
+
+@pytest.mark.asyncio
+async def test_thumbnails_omitted_by_default(seeded_db):
+    await _exec(_thumb("Ha", 1.0, "/thumbs/a.jpg"))
+    data = await _get("")
+    assert all(t["thumbnails"] is None for t in data["targets"])
+
+
+@pytest.mark.asyncio
+async def test_thumbnails_best_frame_per_filter(seeded_db):
+    await _exec(
+        # Two raw names aliasing to H-alpha: the lower HFR one wins.
+        _thumb("Ha", 3.0, "/thumbs/ha_soft.jpg"),
+        _thumb("H_alpha", 1.5, "C:\\thumbs\\ha_sharp.jpg"),
+        # Unmeasured frame loses to a measured one even when more recent.
+        _thumb("O3", None, "/thumbs/o3_unmeasured.jpg", hour=23),
+        _thumb("O3", 4.0, "/thumbs/o3_measured.jpg"),
+        # HFR tie: most recent capture wins.
+        _thumb("L", 2.0, "/thumbs/l_old.jpg", hour=20),
+        _thumb("L", 2.0, "/thumbs/l_new.jpg", hour=22),
+        _thumb(None, 2.0, "/thumbs/nofilter.jpg"),
+        # Non-LIGHT frames never supply a thumbnail.
+        _img(resolved_target_id=TID_M31, image_type="FLAT", filter_used="R",
+             median_hfr=1.0, thumbnail_path="/thumbs/flat.jpg"),
+    )
+    data = await _get("?include_thumbnails=true")
+    m31 = _by_id(data, str(TID_M31))
+    assert m31["thumbnails"] == {
+        "reference_url": None,
+        "filters": {
+            "H-alpha": "/thumbnails/ha_sharp.jpg",
+            "OIII": "/thumbnails/o3_measured.jpg",
+            "L": "/thumbnails/l_new.jpg",
+            "No filter": "/thumbnails/nofilter.jpg",
+        },
+    }
+    # Unresolved groups have no Target row: present but empty.
+    assert _by_id(data, "obj:NGC 7000")["thumbnails"] == {"reference_url": None, "filters": {}}
+
+
+@pytest.mark.asyncio
+async def test_thumbnails_reference_url_only_when_path_set(seeded_db):
+    data = await _get("?include_thumbnails=true")
+    assert _by_id(data, str(TID_M31))["thumbnails"] == {"reference_url": None, "filters": {}}
+
+    await _exec(sql=f"UPDATE targets SET reference_thumbnail_path = 'm31.jpg' WHERE id = '{TID_M31}'")
+    data = await _get("?include_thumbnails=true")
+    assert _by_id(data, str(TID_M31))["thumbnails"]["reference_url"] == (
+        f"/api/targets/{TID_M31}/reference-thumbnail"
+    )

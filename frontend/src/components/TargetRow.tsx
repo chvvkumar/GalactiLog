@@ -1,5 +1,5 @@
 import { Component, Show, For, createMemo } from "solid-js";
-import { A, useNavigate } from "@solidjs/router";
+import { useNavigate } from "@solidjs/router";
 import { useMutation, useQueryClient } from "@tanstack/solid-query";
 // TargetAggregation is the hand-written definition in `../api/types`
 // (optional `user_defined`, present `catalog_id`) -- Slice 15 moved it
@@ -16,6 +16,7 @@ import SessionTable from "./SessionTable";
 import { formatIntegration } from "../utils/format";
 import { apiClient } from "../api/generated/client";
 import { unwrap } from "../api/unwrap";
+import { MosaicLink, isUncategorized, targetDisplayName, targetHref, targetLastSession } from "./targetParts";
 
 const TargetRow: Component<{
   target: TargetAggregation;
@@ -39,43 +40,30 @@ const TargetRow: Component<{
 
   const isOpen = () => expandedTargets().has(props.target.target_id);
 
-  const displayName = () =>
-    props.target.aliases[0] || props.target.primary_name;
+  const displayName = () => targetDisplayName(props.target);
 
-  const lastSession = createMemo(() => {
-    const sorted = [...props.target.sessions].sort(
-      (a, b) => b.session_date.localeCompare(a.session_date)
-    );
-    return sorted[0]?.session_date ?? "\u2014";
-  });
+  const lastSession = createMemo(() => targetLastSession(props.target) ?? "\u2014");
 
   return (
     <>
       {/* Desktop table row -- hidden below md */}
       <tr
         class="border-b border-theme-border cursor-pointer hover:bg-theme-hover transition-colors duration-150 hidden md:table-row"
-        onClick={() => navigate(`/targets/${encodeURIComponent(props.target.target_id)}?view=sessions`)}
+        onClick={() => navigate(targetHref(props.target))}
       >
         <td class={`py-2.5 px-3 hover:text-theme-accent transition-colors ${
-          props.target.target_id === "obj:__uncategorized__"
+          isUncategorized(props.target)
             ? "text-theme-text-tertiary italic"
             : "text-theme-text-primary"
         }`}>
           <span class="inline-flex items-center gap-1.5">
             {displayName()}
-            {props.target.mosaic_id && (
-              <A href={`/mosaics/${props.target.mosaic_id}`} class="text-theme-accent" title={`Mosaic: ${props.target.mosaic_name}`} onClick={(e) => e.stopPropagation()}>
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                  <rect x="2" y="2" width="9" height="9" rx="1" /><rect x="13" y="2" width="9" height="9" rx="1" />
-                  <rect x="2" y="13" width="9" height="9" rx="1" /><rect x="13" y="13" width="9" height="9" rx="1" />
-                </svg>
-              </A>
-            )}
+            <MosaicLink target={props.target} />
           </span>
         </td>
         <Show when={isColumnVisible(vis(), "dashboard", "builtin", "designation")}>
           <td class="py-2.5 px-3 font-mono text-theme-text-secondary text-xs">
-            {props.target.target_id === "obj:__uncategorized__" ? "" : props.target.primary_name}
+            {isUncategorized(props.target) ? "" : props.target.primary_name}
           </td>
         </Show>
         <Show when={isColumnVisible(vis(), "dashboard", "builtin", "palette")}>
@@ -132,25 +120,18 @@ const TargetRow: Component<{
       {/* Mobile card -- shown below md */}
       <tr
         class="md:hidden border-b border-theme-border cursor-pointer hover:bg-theme-hover transition-colors duration-150"
-        onClick={() => navigate(`/targets/${encodeURIComponent(props.target.target_id)}?view=sessions`)}
+        onClick={() => navigate(targetHref(props.target))}
       >
         <td colspan="99" class="p-3">
           <div class="space-y-1.5">
             <div class="flex items-start justify-between gap-2">
               <span class={`text-sm hover:text-theme-accent transition-colors inline-flex items-center gap-1.5 ${
-                props.target.target_id === "obj:__uncategorized__"
+                isUncategorized(props.target)
                   ? "text-theme-text-tertiary italic"
                   : "text-theme-text-primary"
               }`}>
                 {displayName()}
-                {props.target.mosaic_id && (
-                  <A href={`/mosaics/${props.target.mosaic_id}`} class="text-theme-accent" title={`Mosaic: ${props.target.mosaic_name}`} onClick={(e) => e.stopPropagation()}>
-                    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
-                      <rect x="2" y="2" width="9" height="9" rx="1" /><rect x="13" y="2" width="9" height="9" rx="1" />
-                      <rect x="2" y="13" width="9" height="9" rx="1" /><rect x="13" y="13" width="9" height="9" rx="1" />
-                    </svg>
-                  </A>
-                )}
+                <MosaicLink target={props.target} />
               </span>
               <button
                 class="px-2 py-0.5 border border-theme-border-em rounded text-label text-theme-text-secondary hover:text-theme-text-primary hover:border-theme-accent transition-colors flex-shrink-0"
@@ -159,7 +140,7 @@ const TargetRow: Component<{
                 {isOpen() ? "Collapse" : "Expand"}
               </button>
             </div>
-            <Show when={props.target.target_id !== "obj:__uncategorized__"}>
+            <Show when={!isUncategorized(props.target)}>
               <div class="font-mono text-theme-text-secondary text-xs">{props.target.primary_name}</div>
             </Show>
             <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
