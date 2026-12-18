@@ -124,7 +124,11 @@ async def get_reference_thumbnail(
     thumb_path = Path(settings.thumbnails_path) / "reference" / target.reference_thumbnail_path
     if not thumb_path.exists():
         raise HTTPException(status_code=404, detail="Thumbnail file not found")
-    return FileResponse(str(thumb_path), media_type="image/jpeg")
+    return FileResponse(
+        str(thumb_path),
+        media_type="image/jpeg",
+        headers={"Cache-Control": "private, max-age=86400"},
+    )
 
 
 # --- 2e. Export (before path-parameter routes) ---
@@ -195,6 +199,7 @@ async def list_targets_aggregated(
     page_size: int = Query(50, ge=1, le=250),
     include_custom: bool = Query(False),
     custom_filters: str | None = Query(None),
+    include_thumbnails: bool = Query(False),
     user: User = Depends(get_current_user),
 ):
     """Return targets with aggregated session data, filtered by query params."""
@@ -238,6 +243,7 @@ async def list_targets_aggregated(
         page_size=page_size,
         include_custom=include_custom,
         custom_filters=custom_filters,
+        include_thumbnails=include_thumbnails,
     )
 
 

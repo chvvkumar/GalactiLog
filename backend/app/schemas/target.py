@@ -187,6 +187,11 @@ class FrameRecord(BaseModel):
 RigDetail.model_rebuild()
 
 
+class TargetThumbnails(BaseModel):
+    reference_url: str | None = None
+    filters: dict[str, str] = {}
+
+
 class TargetAggregation(BaseModel):
     target_id: str
     primary_name: str
@@ -202,6 +207,7 @@ class TargetAggregation(BaseModel):
     mosaic_name: str | None = None
     custom_values: dict[str, str] | None = None
     user_defined: bool = False
+    thumbnails: TargetThumbnails | None = None
 
 
 class AggregateStats(BaseModel):

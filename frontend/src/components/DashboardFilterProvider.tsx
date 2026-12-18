@@ -7,6 +7,7 @@ import { unwrap } from "../api/unwrap";
 import { queryKeys } from "../api/queryKeys";
 import { useSettingsContext } from "./SettingsProvider";
 import type { ActiveFilters } from "../api/types";
+import { gridState } from "../lib/gridView";
 // TargetAggregationResponse is the hand-written definition in `../api/types`
 // (nested `TargetAggregation.catalog_id` is required), rather than the
 // generated schema, which omits `catalog_id` entirely (a real
@@ -96,6 +97,7 @@ function buildTargetQueryParams(
   sortBy?: string,
   sortDir?: string,
   includeCustom?: boolean,
+  includeThumbnails?: boolean,
 ): TargetQueryParams {
   const params: TargetQueryParams = {};
   if (page != null) params.page = page;
@@ -127,6 +129,8 @@ function buildTargetQueryParams(
   }
   if (filters.catalog) params.catalog = filters.catalog;
   if (includeCustom) params.include_custom = true;
+  // Not in the generated schema yet; only the grid view pays for thumbnails.
+  if (includeThumbnails) loose.include_thumbnails = true;
   return params;
 }
 
@@ -283,11 +287,12 @@ const DashboardFilterProvider: Component<{ children: JSX.Element }> = (props) =>
   // query-key change or unmount), replacing the old hand-rolled
   // `AbortController` -- do not reintroduce manual abort tracking here.
   const targetsQuery = useQuery(() => ({
-    queryKey: queryKeys.targets(filters(), currentPage(), currentPageSize(), apiSortBy(), sortDir(), hasCustomColumns()),
+    // gridState.view is part of the key, so switching list/grid refetches.
+    queryKey: queryKeys.targets(filters(), currentPage(), currentPageSize(), apiSortBy(), sortDir(), hasCustomColumns(), gridState.view === "grid"),
     queryFn: ({ signal }: { signal: AbortSignal }) =>
       apiClient
         .GET("/api/targets", {
-          params: { query: buildTargetQueryParams(filters(), currentPage(), currentPageSize(), apiSortBy(), sortDir(), hasCustomColumns()) },
+          params: { query: buildTargetQueryParams(filters(), currentPage(), currentPageSize(), apiSortBy(), sortDir(), hasCustomColumns(), gridState.view === "grid") },
           signal,
         })
         .then(unwrap) as Promise<TargetAggregationResponse>,
