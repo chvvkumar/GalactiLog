@@ -1,6 +1,9 @@
-import { Component, Show, For, createMemo } from "solid-js";
+import { Component, Show, For, createMemo, createSignal } from "solid-js";
 import { useDashboardFilters, type SortKey } from "./DashboardFilterProvider";
 import TargetTable from "./TargetTable";
+import TargetGrid, { GridControls, Segmented } from "./TargetGrid";
+import GridSettingsPanel from "./GridSettingsPanel";
+import { gridState, updateGrid } from "../lib/gridView";
 import type { ActiveFilters } from "../api/types";
 
 const SkeletonRow: Component = () => (
@@ -51,7 +54,8 @@ function hasActiveFilters(f: ActiveFilters): boolean {
 }
 
 // Sort options ordered to match the desktop table column order left-to-right.
-// Each entry maps a SortKey to the label shown in the mobile sort select.
+// Each entry maps a SortKey to the label shown in the sort select (mobile, and
+// every width in grid view, where there are no table headers to sort by).
 const MOBILE_SORT_OPTIONS: { key: SortKey; label: string }[] = [
   { key: "name", label: "Target Name" },
   { key: "integration", label: "Integration Time" },
@@ -62,6 +66,8 @@ const MOBILE_SORT_OPTIONS: { key: SortKey; label: string }[] = [
 const TargetFeed: Component = () => {
   const { targetData, refetchTargets, fetchError, page, totalPages, totalCount, setPage, pageSize, setPageSize, sortKey, sortDir, toggleSort, filters } = useDashboardFilters();
   const PAGE_SIZES = [10, 25, 50, 100, 250];
+  const isGrid = () => gridState.view === "grid";
+  const [gridSettingsOpen, setGridSettingsOpen] = createSignal(false);
 
   // True when the current result set is empty due to active filters/search (not an empty catalog).
   const isFilteredEmpty = createMemo(() => totalCount() === 0 && hasActiveFilters(filters()));
@@ -172,9 +178,9 @@ const TargetFeed: Component = () => {
                         {(size) => <option value={size}>{size} / page</option>}
                       </For>
                     </select>
-                    {/* Mobile sort controls - hidden on md+ where table headers handle sorting.
+                    {/* Sort controls - hidden on md+ in list view, where table headers handle sorting.
                         Options mirror every sortable column in TargetTable in left-to-right order. */}
-                    <div class="flex items-center gap-1 md:hidden">
+                    <div class="flex items-center gap-1" classList={{ "md:hidden": !isGrid() }}>
                       <select
                         value={sortKey()}
                         onChange={(e) => toggleSort(e.currentTarget.value as SortKey)}
@@ -192,6 +198,15 @@ const TargetFeed: Component = () => {
                         {sortDir() === "asc" ? "\u2191" : "\u2193"}
                       </button>
                     </div>
+                    <Segmented
+                      label="View"
+                      options={[{ value: "list", label: "List" }, { value: "grid", label: "Grid" }]}
+                      value={gridState.view}
+                      onChange={(view) => updateGrid({ view })}
+                    />
+                    <Show when={isGrid()}>
+                      <GridControls onOpenSettings={() => setGridSettingsOpen(true)} />
+                    </Show>
                   </div>
                   <Show when={totalPages() > 1}>
                     <div class="flex items-center gap-1">
@@ -233,8 +248,11 @@ const TargetFeed: Component = () => {
                 </div>
 
                 <div class={`rounded-[var(--radius-sm)] bg-theme-elevated border border-theme-border-em p-3 ${targetData.loading && !fetchError() ? "opacity-50 pointer-events-none transition-opacity" : "transition-opacity"}`}>
-                  <TargetTable targets={data().targets} />
+                  <Show when={isGrid()} fallback={<TargetTable targets={data().targets} />}>
+                    <TargetGrid targets={data().targets} />
+                  </Show>
                 </div>
+                <GridSettingsPanel open={gridSettingsOpen()} onClose={() => setGridSettingsOpen(false)} targets={data().targets} />
               </Show>
             )}
           </Show>

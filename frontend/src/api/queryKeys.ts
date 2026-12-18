@@ -31,7 +31,8 @@ export const queryKeys = {
     sortBy?: string,
     sortDir?: string,
     includeCustom?: boolean,
-  ) => ["targets", filters, page, pageSize, sortBy, sortDir, includeCustom] as const,
+    includeThumbnails?: boolean,
+  ) => ["targets", filters, page, pageSize, sortBy, sortDir, includeCustom, includeThumbnails] as const,
   targetDetail: (targetId: string) => ["targets", targetId, "detail"] as const,
   targetSearch: (query: string, includeUnresolved?: boolean) =>
     ["targets", "search", query, includeUnresolved] as const,

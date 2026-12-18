@@ -22,7 +22,7 @@ from app.schemas.target import (
     TargetAggregationResponse, TargetAggregation, SessionSummary,
     AggregateStats, EquipmentResponse, ObjectTypeCount, TargetSearchResultFuzzy,
 )
-from app.services.target_helpers import sort_clause, categorize_object_type, SIMBAD_CATEGORY_MAP
+from app.services.target_helpers import sort_clause, categorize_object_type, SIMBAD_CATEGORY_MAP, target_thumbnails
 
 
 def _compact(s: str) -> str:
@@ -311,6 +311,7 @@ async def list_targets_aggregated(
     include_custom: bool,
     custom_filters: str | None,
     resolved_only: bool = False,
+    include_thumbnails: bool = False,
 ) -> TargetAggregationResponse:
     """Return targets with aggregated session data, filtered by query params."""
     filter_map, cam_map, tel_map = await load_alias_maps(session)
@@ -866,6 +867,11 @@ async def list_targets_aggregated(
     panel_rows = (await session.execute(panel_q)).all()
     mosaic_map = {str(r[0]): (str(r[1]), r[2]) for r in panel_rows}
 
+    # Thumbnails per target (grid view), one batched query for the page.
+    thumbnails_map: dict[str, dict] = {}
+    if include_thumbnails:
+        thumbnails_map = await target_thumbnails(session, page_target_uuids, filter_map)
+
     # ---------------------------------------------------------------
     # Phase 4c: Custom column values (target-level)
     # ---------------------------------------------------------------
@@ -998,6 +1004,8 @@ async def list_targets_aggregated(
             mosaic_name=mosaic_map.get(basics["target_key"], (None, None))[1],
             custom_values=custom_values_map.get(basics["target_key"]) if include_custom else None,
             user_defined=basics["user_defined"],
+            # Unresolved "obj:" groups have no Target row: empty, never null.
+            thumbnails=thumbnails_map.get(tk, {"reference_url": None, "filters": {}}) if include_thumbnails else None,
         ))
 
     return TargetAggregationResponse(

@@ -54,6 +54,14 @@ export interface SessionSummary {
   fwhm_arcsec?: number | null;
 }
 
+// Present only when the list is requested with include_thumbnails=true (grid
+// view). `filters` maps a normalized filter name to the best frame's thumbnail
+// URL; `reference_url` is the cached DSS2 Red survey cutout.
+export interface TargetThumbnails {
+  reference_url: string | null;
+  filters: Record<string, string>;
+}
+
 export interface TargetAggregation {
   target_id: string;
   primary_name: string;
@@ -70,6 +78,7 @@ export interface TargetAggregation {
   mosaic_name: string | null;
   custom_values?: Record<string, string> | null;
   user_defined?: boolean;
+  thumbnails?: TargetThumbnails | null;
 }
 
 export interface AggregateStats {
